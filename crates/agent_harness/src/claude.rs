@@ -84,6 +84,9 @@ fn option_is_on(options: &serde_json::Map<String, Value>, key: &str) -> bool {
     }
 }
 
+/// Must not start with "sdk": the interactive CLI hides `sdk-*` sessions from `/resume`.
+const ENTRYPOINT: &str = "wu";
+
 pub struct ClaudeHarness {
     executable: Option<PathBuf>,
     config_dir: Option<PathBuf>,
@@ -162,6 +165,10 @@ impl ClaudeHarness {
     ) -> Command {
         let mut cmd = crate::process::command(exe);
         crate::compose_child_path(&mut cmd, exe);
+        // Without an entrypoint, `--print` records sessions as `sdk-cli`, which the
+        // interactive CLI hides from `/resume`. "cli" is rewritten to `sdk-cli` too, so
+        // Wu needs its own name to keep chats resumable from a terminal.
+        cmd.env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT);
         cmd.args([
             "--print",
             "--input-format",
@@ -1793,6 +1800,38 @@ mod tests {
         assert!(persists(&request));
         request.ephemeral = true;
         assert!(!persists(&request));
+    }
+
+    #[test]
+    fn sessions_are_recorded_under_an_entrypoint_the_resume_picker_shows() {
+        let request = RunRequest {
+            prompt: "hi".into(),
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: String::new(),
+            permission: PermissionMode::Ask,
+            resume: None,
+            fork: None,
+            attachments: Vec::new(),
+            skills: Vec::new(),
+            auto_compact_tokens: None,
+            chrome: false,
+            drop_prompt: None,
+            ephemeral: false,
+        };
+        let command = ClaudeHarness::new().build_command(&PathBuf::from("claude"), &request, None);
+        let entrypoint = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "CLAUDE_CODE_ENTRYPOINT")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned());
+        let entrypoint = entrypoint.expect("CLAUDE_CODE_ENTRYPOINT is set");
+        // The CLI hides sdk-* entrypoints from /resume and rewrites "cli" to "sdk-cli" under --print.
+        assert!(!entrypoint.starts_with("sdk"), "{entrypoint}");
+        assert_ne!(entrypoint, "cli");
+        assert!(!entrypoint.is_empty());
     }
 
     #[test]
