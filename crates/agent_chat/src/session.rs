@@ -261,6 +261,10 @@ pub struct SessionMetadata {
     /// The agent's id for a message taken back to edit, forgotten by the agent on the next run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped_prompt: Option<String>,
+    /// The agent's own saved chat this one continues; kept after the fork so that chat stays
+    /// out of the list of chats to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
 }
 
 impl SessionMetadata {
@@ -286,6 +290,7 @@ impl SessionMetadata {
             project_root: None,
             branch: None,
             dropped_prompt: None,
+            imported_from: None,
         }
     }
 
@@ -4074,17 +4079,27 @@ impl AgentStore {
         cx.spawn(async move |this, cx| {
             let sessions = listing.await??;
             this.read_with(cx, |this, _| {
-                let own: HashSet<&str> = this
-                    .sessions
-                    .iter()
-                    .filter_map(|metadata| metadata.native_session_id.as_deref())
-                    .collect();
+                let own = this.agent_session_ids();
                 sessions
                     .into_iter()
                     .filter(|session| !own.contains(session.id.as_str()))
                     .collect()
             })
         })
+    }
+
+    /// The agent's own ids for chats Wu runs or has continued.
+    pub fn agent_session_ids(&self) -> HashSet<&str> {
+        self.sessions
+            .iter()
+            .flat_map(|metadata| {
+                [
+                    metadata.native_session_id.as_deref(),
+                    metadata.imported_from.as_deref(),
+                ]
+            })
+            .flatten()
+            .collect()
     }
 
     /// The agent copies the saved chat on the first message, so the original stays as it was.
@@ -4107,6 +4122,7 @@ impl AgentStore {
                 let mut metadata =
                     SessionMetadata::new(kind, cwd, this.new_chat_settings(kind, cx));
                 metadata.title = agent_title(&external.title);
+                metadata.imported_from = Some(external.id.clone());
                 metadata.fork_source = Some(external.id);
                 let session =
                     this.insert_session(metadata, SavedTranscript::EntriesOnly(Vec::new()), cx);
@@ -6522,6 +6538,38 @@ done
             assert!(context.contains("Fix the bug") && context.contains("Fixed."));
             assert!(!session.is_working());
         });
+    }
+
+    #[gpui::test]
+    async fn continued_saved_chats_stay_out_of_the_chats_to_continue(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let id = session_id(&session, cx);
+        store.update(cx, |store, cx| {
+            store.update_session_metadata(
+                &id,
+                |metadata| {
+                    metadata.imported_from = Some("from-terminal".into());
+                    metadata.native_session_id = Some("forked-in-wu".into());
+                    metadata.fork_source = None;
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            let ids = store.agent_session_ids();
+            assert!(ids.contains("from-terminal"), "the original chat");
+            assert!(ids.contains("forked-in-wu"), "Wu's own copy");
+        });
+
+        let metadata = session.read_with(cx, |session, _| session.metadata().clone());
+        let saved = serde_json::to_string(&metadata).expect("encode metadata");
+        let loaded: SessionMetadata = serde_json::from_str(&saved).expect("decode metadata");
+        assert_eq!(loaded.imported_from.as_deref(), Some("from-terminal"));
     }
 
     #[gpui::test]

@@ -5,6 +5,7 @@ use crate::{
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, SessionSummary},
 };
+use agent_harness::ExternalSession;
 use anyhow::Result;
 use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
@@ -13,7 +14,7 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity,
     EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
-    PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg,
+    PromptLevel, Render, RenderOnce, ScrollHandle, SharedString, Styled, Subscription, Svg, Task,
     TextStyleRefinement, Transformation, WeakEntity, Window, anchored, deferred, div, percentage,
     point, px, rgb, svg,
 };
@@ -237,8 +238,24 @@ pub struct AgentPanel {
     list_scroll: ScrollHandle,
     list_model: Option<ListModel>,
     showing_saved: bool,
+    external_chats: Vec<ExternalChat>,
+    external_roots: Vec<PathBuf>,
+    external_load: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A chat saved by an agent's own app (its CLI, VS Code, ...) that Wu can continue.
+#[derive(Clone)]
+struct ExternalChat {
+    kind: AgentKind,
+    root: PathBuf,
+    session: ExternalSession,
+}
+
+/// Only Claude Code is listed without being asked: its chats are read from files, while the
+/// other agents have to be started to list theirs.
+const LISTED_EXTERNAL_AGENTS: &[AgentKind] = &[AgentKind::Claude];
+const MAX_EXTERNAL_ROWS: usize = 10;
 
 impl AgentPanel {
     pub async fn load(
@@ -269,7 +286,7 @@ impl AgentPanel {
             });
             editor
         });
-        Self {
+        let mut panel = Self {
             _subscriptions: vec![
                 cx.observe(&store, |this, _, cx| {
                     this.list_model = None;
@@ -283,6 +300,9 @@ impl AgentPanel {
                     if !same_roots {
                         this.list_model = None;
                         cx.notify();
+                    }
+                    if this.external_roots != chat_roots(&project, cx) {
+                        this.reload_external_chats(cx);
                     }
                 }),
                 cx.subscribe(&search, |this, _, event: &EditorEvent, cx| {
@@ -308,7 +328,94 @@ impl AgentPanel {
             list_scroll: ScrollHandle::new(),
             list_model: None,
             showing_saved: false,
+            external_chats: Vec::new(),
+            external_roots: Vec::new(),
+            external_load: None,
+        };
+        panel.reload_external_chats(cx);
+        panel
+    }
+
+    /// Chats started outside Wu change behind its back, so they are listed again whenever the
+    /// panel is shown or the project's folders change.
+    fn reload_external_chats(&mut self, cx: &mut Context<Self>) {
+        if !agent_chat_enabled(cx) {
+            return;
         }
+        let enabled = AgentChatSettings::get_global(cx).agents().to_vec();
+        let roots = chat_roots(&self.project, cx);
+        self.external_roots = roots.clone();
+        let listings: Vec<_> = LISTED_EXTERNAL_AGENTS
+            .iter()
+            .copied()
+            .filter(|kind| enabled.contains(kind))
+            .flat_map(|kind| roots.iter().map(move |root| (kind, root.clone())))
+            .map(|(kind, root)| {
+                let listing = self.store.update(cx, |store, cx| {
+                    store.external_sessions(kind, root.clone(), cx)
+                });
+                (kind, root, listing)
+            })
+            .collect();
+        self.external_load = Some(cx.spawn(async move |this, cx| {
+            let mut chats = Vec::new();
+            for (kind, root, listing) in listings {
+                match listing.await {
+                    Ok(sessions) => chats.extend(sessions.into_iter().map(|session| {
+                        ExternalChat {
+                            kind,
+                            root: root.clone(),
+                            session,
+                        }
+                    })),
+                    Err(error) => {
+                        log::info!("{} saved chats unavailable: {error:#}", kind.label())
+                    }
+                }
+            }
+            chats.sort_by_key(|chat| std::cmp::Reverse(chat.session.updated_at));
+            this.update(cx, |this, cx| {
+                this.external_chats = chats;
+                this.list_model = None;
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
+    fn continue_external_chat(
+        &mut self,
+        chat: ExternalChat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = self.store.update(cx, |store, cx| {
+            store.continue_external(chat.kind, chat.root, chat.session, cx)
+        });
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| match opening.await {
+            Ok(session) => workspace
+                .update_in(cx, |workspace, window, cx| {
+                    open_chat(workspace, session, window, cx)
+                })
+                .log_err(),
+            Err(error) => workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<AgentPanel>(),
+                            t!(
+                                "Couldn't open the chat: {error}",
+                                error = format!("{error:#}")
+                            )
+                            .to_string(),
+                        ),
+                        cx,
+                    )
+                })
+                .log_err(),
+        })
+        .detach();
     }
 
     fn open_session(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
@@ -1121,19 +1228,79 @@ impl AgentPanel {
             .enumerate()
             .map(|(index, group)| GroupModel::new(group, index > 0, now))
             .collect();
-        let row_ids = groups
+        let mut row_ids: HashSet<SharedString> = groups
             .iter()
             .flat_map(|group| group.rows.iter().map(|row| row.id.clone()))
             .collect();
+        let own = store.agent_session_ids();
+        let external: Vec<&ExternalChat> = self
+            .external_chats
+            .iter()
+            .filter(|chat| !own.contains(chat.session.id.as_str()))
+            .collect();
+        let external_group = (!external.is_empty()).then(|| {
+            let matching: Vec<&ExternalChat> = external
+                .iter()
+                .copied()
+                .filter(|chat| Self::external_matches_search(chat, &query))
+                .collect();
+            let collapsed = !searching && prefs.collapsed_sections.iter().any(|id| id == EXTERNAL_KEY);
+            let shown = if collapsed {
+                0
+            } else if searching {
+                matching.len()
+            } else {
+                matching.len().min(MAX_EXTERNAL_ROWS)
+            };
+            let rows: Vec<ExternalRowModel> = matching
+                .iter()
+                .take(shown)
+                .map(|chat| ExternalRowModel::new((*chat).clone(), now))
+                .collect();
+            row_ids.extend(rows.iter().map(|row| row.id.clone()));
+            ExternalGroupModel {
+                header: GroupModel {
+                    key: EXTERNAL_KEY.into(),
+                    section_id: format!("{EXTERNAL_KEY}-section").into(),
+                    label_id: format!("{EXTERNAL_KEY}-label").into(),
+                    label: disclosure_label(
+                        &t!("Claude Code chats from elsewhere"),
+                        collapsed,
+                        external.len(),
+                    ),
+                    collapsed,
+                    top_gap: !groups.is_empty(),
+                    rows: Vec::new(),
+                },
+                rows,
+                hidden: matching.len() - shown.min(matching.len()),
+            }
+        });
         ListModel {
             roots,
             language: i18n::language(),
-            has_any,
+            has_any: has_any || external_group.is_some(),
             searching,
             compact: prefs.compact_rows,
             groups,
+            external: external_group.filter(|group| !(searching && group.rows.is_empty())),
             row_ids,
         }
+    }
+
+    fn external_matches_search(chat: &ExternalChat, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let project = chat
+            .root
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        crate::session::display_title(&chat.session.title)
+            .to_lowercase()
+            .contains(query)
+            || project.contains(query)
     }
 
     fn refresh_list_model(&mut self, now: i64, cx: &App) {
@@ -1159,7 +1326,9 @@ impl AgentPanel {
     }
 
     fn render_list(&self, model: &ListModel, cx: &Context<Self>) -> AnyElement {
-        let active: Option<AnyElement> = if model.groups.is_empty() {
+        let active: Option<AnyElement> = if model.groups.is_empty() && model.external.is_some() {
+            None
+        } else if model.groups.is_empty() {
             Some(
                 div()
                     .px(px(SPACE_SM))
@@ -1194,9 +1363,111 @@ impl AgentPanel {
                 .track_scroll(&self.list_scroll)
                 .px(px(SPACE_SM))
                 .pt(px(LIST_PAD_TOP))
-                .children(active),
+                .children(active)
+                .children(
+                    model
+                        .external
+                        .as_ref()
+                        .map(|group| self.render_external_group(group, cx)),
+                ),
         )
         .into_any_element()
+    }
+
+    fn render_external_group(&self, group: &ExternalGroupModel, cx: &Context<Self>) -> AnyElement {
+        let header = self.section_header(&group.header, cx);
+        let show_more = (!group.header.collapsed && group.hidden > 0).then(|| {
+            let hover = cx.theme().colors().element_hover;
+            h_flex()
+                .id("agent-external-more")
+                .h(px(29.))
+                .px(px(SPACE_SM))
+                .rounded(px(8.))
+                .text_size(ui(12.))
+                .text_color(text_faint(cx))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(t!("Show {count} more…", count = group.hidden))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workspace
+                        .update(cx, |workspace, cx| {
+                            crate::saved_chats::toggle(workspace, window, cx)
+                        })
+                        .log_err();
+                }))
+        });
+        div()
+            .w_full()
+            .pb(px(SPACE_SM))
+            .when(group.header.top_gap, |this| this.pt(px(SECTION_GAP)))
+            .child(
+                v_flex()
+                    .id(group.header.section_id.clone())
+                    .w_full()
+                    .rounded(px(8.))
+                    .child(header)
+                    .when(!group.rows.is_empty() || show_more.is_some(), |this| {
+                        this.child(
+                            v_flex()
+                                .w_full()
+                                .pt(px(DISCLOSURE_BODY_INSET))
+                                .gap(px(LIST_GAP))
+                                .children(
+                                    group
+                                        .rows
+                                        .iter()
+                                        .map(|row| self.render_external_row(row, cx)),
+                                )
+                                .children(show_more),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_external_row(&self, row: &ExternalRowModel, cx: &Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        let text = colors.text;
+        let hover = colors.element_hover;
+        let time_color = colors.text_muted.opacity(0.8);
+        let kind = row.chat.kind;
+        let chat = row.chat.clone();
+        h_flex()
+            .id(row.row_id.clone())
+            .h(px(29.))
+            .w_full()
+            .gap(px(SPACE_SM))
+            .px(px(SPACE_SM))
+            .rounded(px(8.))
+            .text_color(text.opacity(0.8))
+            .hover(move |style| style.bg(hover).text_color(text))
+            .cursor_pointer()
+            .tooltip(Tooltip::text(t!("Continue this chat in Wu")))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.continue_external_chat(chat.clone(), window, cx)
+            }))
+            .child(glyph(
+                agent_logo(kind),
+                HARNESS_ICON_SIZE,
+                agent_tint(kind).map_or(colors.text_muted, |tint| tint.opacity(0.8)),
+            ))
+            .child(faded_label(
+                row.title_id.clone(),
+                true,
+                div()
+                    .text_size(ui(13.))
+                    .line_height(px(17.))
+                    .child(row.title.clone()),
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(ui(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(time_color)
+                    .child(row.time_ago.clone()),
+            )
+            .into_any_element()
     }
 
     fn render_group(
@@ -1239,6 +1510,7 @@ struct ListModel {
     searching: bool,
     compact: bool,
     groups: Vec<GroupModel>,
+    external: Option<ExternalGroupModel>,
     row_ids: HashSet<SharedString>,
 }
 
@@ -1250,6 +1522,45 @@ impl ListModel {
                 row.elapsed_minutes = elapsed_minutes;
                 row.time_ago = format_time_ago(row.session.updated_at, now).into();
             }
+        }
+        for row in self.external.iter_mut().flat_map(|group| &mut group.rows) {
+            let elapsed_minutes = elapsed_minutes(row.chat.session.updated_at, now);
+            if elapsed_minutes != row.elapsed_minutes {
+                row.elapsed_minutes = elapsed_minutes;
+                row.time_ago = format_time_ago(row.chat.session.updated_at, now).into();
+            }
+        }
+    }
+}
+
+struct ExternalGroupModel {
+    header: GroupModel,
+    rows: Vec<ExternalRowModel>,
+    /// Matching chats left out to keep the list short; the saved chat picker shows them all.
+    hidden: usize,
+}
+
+struct ExternalRowModel {
+    chat: ExternalChat,
+    id: SharedString,
+    title: SharedString,
+    row_id: SharedString,
+    title_id: SharedString,
+    elapsed_minutes: i64,
+    time_ago: SharedString,
+}
+
+impl ExternalRowModel {
+    fn new(chat: ExternalChat, now: i64) -> Self {
+        let id = format!("external:{}", chat.session.id);
+        Self {
+            title: crate::session::display_title(&chat.session.title),
+            row_id: format!("agent-external-row-{id}").into(),
+            title_id: format!("agent-external-title-{id}").into(),
+            elapsed_minutes: elapsed_minutes(chat.session.updated_at, now),
+            time_ago: format_time_ago(chat.session.updated_at, now).into(),
+            id: id.into(),
+            chat,
         }
     }
 }
@@ -1441,6 +1752,7 @@ fn layout_list<'a>(
 
 const PINNED_KEY: &str = "agent-pinned";
 const CHATS_KEY: &str = "agent-chats";
+const EXTERNAL_KEY: &str = "agent-external";
 
 fn project_key(project: &Path) -> String {
     format!("agent-project:{}", project.to_string_lossy())
@@ -1961,6 +2273,8 @@ impl Panel for AgentPanel {
     fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
         if active && !agent_chat_enabled(cx) {
             cx.emit(PanelEvent::Close);
+        } else if active {
+            self.reload_external_chats(cx);
         }
     }
 }
