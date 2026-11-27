@@ -54,6 +54,11 @@ xcuserdata/
 
 .local*
 /inno
+# Downloaded by script/bundle-windows.ps1
+/AGS_SDK-*
+/AGS_SDK_v*.zip
+/conpty
+/Microsoft.Windows.Console.ConPTY.*.nupkg
 
 /video
 /notes

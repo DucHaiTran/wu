@@ -2,7 +2,10 @@
 Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
-    [Parameter()][Alias('a')][string]$Architecture
+    [Parameter()][Alias('a')][string]$Architecture,
+    [Parameter()][Alias('c')][ValidateSet('stable', 'dev')][string]$Channel,
+    [Parameter()][switch]$NoLto,
+    [Parameter()][switch]$SkipRemoteServer
 )
 
 # https://stackoverflow.com/questions/57949031/powershell-script-stops-if-program-fails-like-bash-set-o-errexit
@@ -39,16 +42,20 @@ function Get-VSArch {
 $target = "$Architecture-pc-windows-msvc"
 
 if ($Help) {
-    Write-Output "Usage: bundle-windows.ps1 [-Architecture x86_64|aarch64] [-Install] [-Help]"
+    Write-Output "Usage: bundle-windows.ps1 [-Architecture x86_64|aarch64] [-Channel stable|dev] [-NoLto] [-SkipRemoteServer] [-Install] [-Help]"
     Write-Output "Build the installer for Windows."
     Write-Output "Options:"
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
+    Write-Output "  -Channel, -c      Release channel to build, instead of crates/wu/RELEASE_CHANNEL"
+    Write-Output "  -NoLto            Skip link-time optimization, which needs much less memory"
+    Write-Output "  -SkipRemoteServer Don't build the remote server"
     Write-Output "  -Install, -i      Run the installer after building."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
 
-$vsDevShell = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\*\Common7\Tools\Launch-VsDevShell.ps1" -ErrorAction SilentlyContinue | Select-Object -First 1
+# Build Tools install under "Program Files (x86)", the full editions under "Program Files".
+$vsDevShell = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\*\Common7\Tools\Launch-VsDevShell.ps1", "C:\Program Files (x86)\Microsoft Visual Studio\2022\*\Common7\Tools\Launch-VsDevShell.ps1" -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($vsDevShell) {
     Push-Location
     & $vsDevShell.FullName -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
@@ -59,7 +66,7 @@ $workspace = (Resolve-Path "$PSScriptRoot\..").Path
 $env:ZED_WORKSPACE = $workspace
 
 Push-Location -Path "$workspace\crates\wu"
-$channel = Get-Content "RELEASE_CHANNEL"
+$channel = if ($Channel) { $Channel } else { (Get-Content "RELEASE_CHANNEL").Trim() }
 $env:ZED_RELEASE_CHANNEL = $channel
 $env:RELEASE_CHANNEL = $channel
 Pop-Location
@@ -70,6 +77,11 @@ if ([string]::IsNullOrWhiteSpace($env:RELEASE_VERSION)) {
 }
 
 $innoDir = "$workspace\inno\$Architecture"
+
+if ($NoLto) {
+    $env:CARGO_PROFILE_RELEASE_LTO = "false"
+    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
+}
 
 function PrepareForBundle {
     if (Test-Path "$innoDir") {
@@ -199,7 +211,7 @@ function BuildInstaller {
             $appIconName = "app-icon-dev"
             $appName = "Wu Dev"
             $appDisplayName = "Wu Dev"
-            $appSetupName = "Wu-$Architecture"
+            $appSetupName = "Wu-Dev-$Architecture"
             $appMutex = "Wu-Editor-Dev-Instance-Mutex"
             $appExeName = "Wu"
             $regValueName = "WuDev"
@@ -214,7 +226,14 @@ function BuildInstaller {
     }
 
     # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
-    $innoSetupPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    # A per-user install (the winget default) lands in LocalAppData instead.
+    $innoSetupPath = @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $innoSetupPath) {
+        throw "ISCC.exe not found; install Inno Setup 6"
+    }
 
     $definitions = @{
         "AppId"          = $appId
@@ -262,7 +281,9 @@ Push-Location $workspace
 PrepareForBundle
 GenerateLicenses
 BuildWuAndItsFriends
-BuildRemoteServer
+if (-not $SkipRemoteServer) {
+    BuildRemoteServer
+}
 MakeAppx
 DownloadAMDGpuServices
 DownloadConpty
