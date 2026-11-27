@@ -611,6 +611,10 @@ pub struct StatusBarSettingsContent {
     ///
     /// Default: false
     pub line_endings_button: Option<bool>,
+    /// Whether to show the button that opens the Git Graph in the status bar.
+    ///
+    /// Default: true
+    pub git_graph_button: Option<bool>,
     /// Whether to show the active encoding button in the status bar.
     ///
     /// Default: non_utf8

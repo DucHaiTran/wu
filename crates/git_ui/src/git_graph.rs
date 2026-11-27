@@ -1235,6 +1235,73 @@ fn resolve_file_history_target(
     Some((repo.read(cx).id, LogSource::Path(repo_path)))
 }
 
+/// Status bar button that opens the active repository's Git Graph.
+pub struct GitGraphStatusButton {
+    project: Entity<project::Project>,
+    _subscription: Subscription,
+}
+
+impl GitGraphStatusButton {
+    pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+        let project = workspace.project().clone();
+        let git_store = project.read(cx).git_store().clone();
+        Self {
+            _subscription: cx.subscribe(&git_store, |_, _, _: &GitStoreEvent, cx| cx.notify()),
+            project,
+        }
+    }
+}
+
+impl Render for GitGraphStatusButton {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !workspace::StatusBarSettings::get_global(cx).git_graph_button
+            || self.project.read(cx).active_repository(cx).is_none()
+        {
+            return div().into_any_element();
+        }
+        IconButton::new("status-bar-git-graph", IconName::GitGraph)
+            .icon_size(IconSize::Small)
+            .tooltip(|_window, cx| Tooltip::for_action(t!("Open Git Graph"), &Open, cx))
+            .on_click(|_, window, cx| window.dispatch_action(Open.boxed_clone(), cx))
+            .into_any_element()
+    }
+}
+
+impl workspace::StatusItemView for GitGraphStatusButton {
+    fn set_active_pane_item(
+        &mut self,
+        _active_pane_item: Option<&dyn workspace::item::ItemHandle>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<workspace::HideStatusItem> {
+        Some(workspace::HideStatusItem::new(|settings| {
+            settings.status_bar.get_or_insert_default().git_graph_button = Some(false);
+        }))
+    }
+}
+
+/// Opens the whole history of one repository, whichever repository is active.
+pub fn open_for_repository(
+    workspace: &mut Workspace,
+    repo_id: RepositoryId,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let git_store = workspace.project().read(cx).git_store().clone();
+    open_or_reuse_graph(
+        workspace,
+        repo_id,
+        git_store,
+        LogSource::All,
+        None,
+        window,
+        cx,
+    );
+}
+
 pub fn open_or_reuse_graph(
     workspace: &mut Workspace,
     repo_id: RepositoryId,

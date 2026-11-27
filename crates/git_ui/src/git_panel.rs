@@ -6606,6 +6606,19 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
+                        .child(
+                            IconButton::new("changes-header-git-graph", IconName::GitGraph)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::for_action_title_in(
+                                    t!("Open Git Graph"),
+                                    &crate::git_graph::Open,
+                                    &self.focus_handle,
+                                ))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(crate::git_graph::Open.boxed_clone(), cx)
+                                }),
+                        )
                         .child(self.render_view_options_menu("view_options_menu"))
                         .child(self.render_git_changes_actions_button(cx)),
                 ),
@@ -6747,6 +6760,31 @@ impl GitPanel {
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
+            })
+            .child({
+                let workspace = self.workspace.clone();
+                let repository_id = snapshot.id;
+                IconButton::new(
+                    ElementId::NamedInteger("repository-git-graph".into(), snapshot.id.0),
+                    IconName::GitGraph,
+                )
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .tooltip(Tooltip::text(t!("Open Git Graph")))
+                .on_click(move |_, window, cx| {
+                    // The row itself makes the repository active; opening its graph must not.
+                    cx.stop_propagation();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            crate::git_graph::open_for_repository(
+                                workspace,
+                                repository_id,
+                                window,
+                                cx,
+                            )
+                        })
+                        .log_err();
+                })
             })
             .tooltip(Tooltip::text(path))
             .on_click(move |_, _, cx| {
