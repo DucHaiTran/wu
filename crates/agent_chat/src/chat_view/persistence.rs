@@ -78,6 +78,7 @@ impl SerializableItem for ChatView {
         }
         let db = ChatTabsDb::global(cx);
         let store = AgentStore::global(project.read(cx).languages().clone(), cx);
+        crate::agent_panel::register_remote_host(&project, &store, cx);
         window.spawn(cx, async move |cx| {
             let chat_id = db
                 .get_chat_tab(item_id, workspace_id)?

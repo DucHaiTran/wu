@@ -1,6 +1,6 @@
 use super::{
     AgentPanel, HARNESS_ICON_SIZE, LIST_GAP, LIST_PAD_TOP, SPACE_SM, chat_roots, chat_view_for,
-    faded_label, format_time_ago, glyph, open_chat,
+    faded_label, format_time_ago, glyph, open_chat, remote_host_key,
 };
 use crate::{
     chat_style::{text_faint, ui},
@@ -71,7 +71,11 @@ impl AgentPanel {
     pub(super) fn render_saved_messages(&self, cx: &Context<Self>) -> AnyElement {
         let store = self.store.read(cx);
         let chats: HashMap<String, SessionSummary> = store
-            .sessions_in(&chat_roots(&self.project, cx), cx)
+            .sessions_on(
+                remote_host_key(&self.project, cx).as_deref(),
+                &chat_roots(&self.project, cx),
+                cx,
+            )
             .into_iter()
             .map(|session| (session.id.clone(), session))
             .collect();

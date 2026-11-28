@@ -87,9 +87,14 @@ fn option_is_on(options: &serde_json::Map<String, Value>, key: &str) -> bool {
 /// Must not start with "sdk": the interactive CLI hides `sdk-*` sessions from `/resume`.
 const ENTRYPOINT: &str = "wu";
 
+/// Commands over SSH run in a non-login shell, which often lacks the installer's bin folders.
+const REMOTE_LAUNCH: &str =
+    "PATH=\"$HOME/.local/bin:$HOME/.claude/local:$PATH\"; exec claude \"$@\"";
+
 pub struct ClaudeHarness {
     executable: Option<PathBuf>,
     config_dir: Option<PathBuf>,
+    remote: Option<crate::RemoteHost>,
     titles: Arc<history::TitleCache>,
     interrupt_grace: Duration,
     kill_grace: Duration,
@@ -102,6 +107,7 @@ impl Default for ClaudeHarness {
         Self {
             executable: None,
             config_dir: None,
+            remote: None,
             titles: Arc::default(),
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
@@ -126,8 +132,50 @@ impl ClaudeHarness {
         self
     }
 
+    /// Runs Claude Code on `host`, with that machine's files, sign-in and saved chats.
+    pub fn with_remote(mut self, host: crate::RemoteHost) -> Self {
+        self.remote = Some(host);
+        self
+    }
+
     fn config_dir(&self) -> PathBuf {
         self.config_dir.clone().unwrap_or_else(claude_config_dir)
+    }
+
+    /// Starts `claude` with `args`, on the remote host when there is one.
+    fn claude_command(
+        &self,
+        exe: &std::path::Path,
+        args: Vec<String>,
+        cwd: Option<&str>,
+    ) -> Result<Command, HarnessError> {
+        // Without an entrypoint, `--print` records sessions as `sdk-cli`, which the
+        // interactive CLI hides from `/resume`. "cli" is rewritten to `sdk-cli` too, so
+        // Wu needs its own name to keep chats resumable from a terminal.
+        let entrypoint = ("CLAUDE_CODE_ENTRYPOINT".to_string(), ENTRYPOINT.to_string());
+        if let Some(host) = &self.remote {
+            let mut launch = vec![
+                "-lc".to_string(),
+                REMOTE_LAUNCH.to_string(),
+                "claude".to_string(),
+            ];
+            launch.extend(args);
+            return host.command(crate::RemoteCommand {
+                program: "sh".to_string(),
+                args: launch,
+                env: vec![entrypoint],
+                cwd: cwd.map(str::to_owned),
+            });
+        }
+        let mut cmd = crate::process::command(exe);
+        crate::compose_child_path(&mut cmd, exe);
+        cmd.env(entrypoint.0, entrypoint.1);
+        cmd.args(args);
+        match cwd {
+            Some(cwd) => cmd.current_dir(cwd),
+            None => cmd.current_dir(crate::executable::scratch_dir()),
+        };
+        Ok(cmd)
     }
 
     pub fn with_graces(mut self, interrupt_grace: Duration, kill_grace: Duration) -> Self {
@@ -137,6 +185,10 @@ impl ClaudeHarness {
     }
 
     fn resolve_executable(&self) -> Result<PathBuf, HarnessError> {
+        if self.remote.is_some() {
+            // The remote shell finds it; see `REMOTE_LAUNCH`.
+            return Ok(PathBuf::from("claude"));
+        }
         if let Some(p) = &self.executable {
             return crate::executable::validate_native_override(p);
         }
@@ -162,14 +214,9 @@ impl ClaudeHarness {
         exe: &PathBuf,
         request: &RunRequest,
         discovered: Option<&[crate::Model]>,
-    ) -> Command {
-        let mut cmd = crate::process::command(exe);
-        crate::compose_child_path(&mut cmd, exe);
-        // Without an entrypoint, `--print` records sessions as `sdk-cli`, which the
-        // interactive CLI hides from `/resume`. "cli" is rewritten to `sdk-cli` too, so
-        // Wu needs its own name to keep chats resumable from a terminal.
-        cmd.env("CLAUDE_CODE_ENTRYPOINT", ENTRYPOINT);
-        cmd.args([
+        resume_at: Option<&str>,
+    ) -> Result<Command, HarnessError> {
+        let mut args: Vec<String> = [
             "--print",
             "--input-format",
             "stream-json",
@@ -185,52 +232,62 @@ impl ClaudeHarness {
             // Undocumented: routes `can_use_tool` requests to the stdio control channel.
             "--permission-prompt-tool",
             "stdio",
-        ]);
+        ]
+        .map(String::from)
+        .into();
         if let Some(model) = &request.model {
-            cmd.arg("--model");
-            cmd.arg(model_argument_for(
+            args.push("--model".into());
+            args.push(model_argument_for(
                 model,
                 &request.model_options,
                 discovered,
             ));
         }
         if let Some(effort) = to_effort(request.reasoning, request.model.as_deref()) {
-            cmd.args(["--effort", effort]);
+            args.extend(["--effort".to_string(), effort.to_string()]);
         }
-        cmd.args(permission_args(request.permission));
+        args.extend(
+            permission_args(request.permission)
+                .iter()
+                .map(|arg| arg.to_string()),
+        );
         // Headless sessions only connect the Chrome extension when asked to.
-        cmd.arg(if request.chrome {
-            "--chrome"
-        } else {
-            "--no-chrome"
-        });
+        args.push(if request.chrome { "--chrome" } else { "--no-chrome" }.into());
         if let Some(resume) = &request.resume {
-            cmd.arg(format!("--resume={resume}"));
+            args.push(format!("--resume={resume}"));
         } else if let Some(fork) = &request.fork {
-            cmd.arg(format!("--resume={fork}"));
-            cmd.arg("--fork-session");
+            args.push(format!("--resume={fork}"));
+            args.push("--fork-session".into());
+        }
+        if let Some(id) = resume_at {
+            args.push(format!("--resume-session-at={id}"));
         }
         if request.ephemeral {
-            cmd.arg("--no-session-persistence");
+            args.push("--no-session-persistence".into());
         }
         let settings = flag_settings(request);
         if !settings.is_empty() {
-            cmd.arg("--settings");
-            cmd.arg(Value::Object(settings).to_string());
+            args.push("--settings".into());
+            args.push(Value::Object(settings).to_string());
         }
-        if request.cwd.is_empty() {
-            cmd.current_dir(crate::executable::scratch_dir());
-        } else {
-            cmd.current_dir(&request.cwd);
-        }
+        let cwd = (!request.cwd.is_empty()).then_some(request.cwd.as_str());
+        let mut cmd = self.claude_command(exe, args, cwd)?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        cmd
+        Ok(cmd)
     }
 
     fn discovery_context(&self) -> Result<crate::ModelContext, HarnessError> {
+        if let Some(host) = &self.remote {
+            // The remote binary and sign-in can't be fingerprinted from here.
+            return Ok(crate::ModelContext {
+                hash: format!("remote:{}", host.key()),
+                binary_path: PathBuf::from("claude"),
+                binary_version: None,
+            });
+        }
         crate::model_context::context(self.id(), &self.resolve_executable()?, &[])
     }
 
@@ -245,10 +302,7 @@ impl ClaudeHarness {
 
     async fn probe_initialize(&self, cwd: Option<&std::path::Path>) -> Result<Value, HarnessError> {
         let exe = self.resolve_executable()?;
-        let mut cmd = crate::process::command(&exe);
-        cmd.current_dir(cwd.map_or_else(crate::executable::scratch_dir, std::path::Path::to_path_buf));
-        crate::compose_child_path(&mut cmd, &exe);
-        cmd.args([
+        let args = [
             "--print",
             "--input-format",
             "stream-json",
@@ -256,7 +310,11 @@ impl ClaudeHarness {
             "stream-json",
             // The CLI rejects stream-json output without --verbose.
             "--verbose",
-        ]);
+        ]
+        .map(String::from)
+        .into();
+        let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+        let mut cmd = self.claude_command(&exe, args, cwd.as_deref())?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -641,6 +699,10 @@ impl Harness for ClaudeHarness {
         &self,
         cwd: &std::path::Path,
     ) -> Result<Vec<ExternalSession>, HarnessError> {
+        if self.remote.is_some() {
+            // Listing chats saved on the remote machine isn't supported yet.
+            return Ok(Vec::new());
+        }
         let config_dir = self.config_dir();
         let cwd = cwd.to_owned();
         let titles = self.titles.clone();
@@ -654,6 +716,11 @@ impl Harness for ClaudeHarness {
         cwd: &std::path::Path,
         session_id: &str,
     ) -> Result<Vec<AgentEvent>, HarnessError> {
+        if self.remote.is_some() {
+            return Err(HarnessError::Protocol(
+                n!("Chats saved on a remote machine can't be opened yet.").into(),
+            ));
+        }
         let config_dir = self.config_dir();
         let cwd = cwd.to_owned();
         let session_id = session_id.to_owned();
@@ -691,7 +758,12 @@ impl ClaudeHarness {
         let exe = self.resolve_executable()?;
         let mut resume_at = None;
         let mut drop_problem = None;
-        if let (Some(session_id), Some(prompt)) =
+        if self.remote.is_some() && request.drop_prompt.take().is_some() {
+            drop_problem = Some(
+                t!("Claude Code couldn't find your earlier message, so it may still see it.")
+                    .to_string(),
+            );
+        } else if let (Some(session_id), Some(prompt)) =
             (request.resume.clone(), request.drop_prompt.take())
         {
             let config_dir = self.config_dir();
@@ -710,15 +782,14 @@ impl ClaudeHarness {
             }
         }
         let discovered = self.models_cache.peek();
-        let mut cmd = self.build_command(&exe, &request, discovered.as_deref());
-        if let Some(id) = &resume_at {
-            cmd.arg(format!("--resume-session-at={id}"));
-        }
-        let normalizer = if let Some(session_id) = request.resume.as_ref().or(request.fork.as_ref())
-        {
-            Normalizer::for_resume(&self.config_dir(), session_id).await
-        } else {
-            Normalizer::new()
+        let mut cmd =
+            self.build_command(&exe, &request, discovered.as_deref(), resume_at.as_deref())?;
+        // A remote chat's saved history lives on the remote machine, out of reach here.
+        let normalizer = match request.resume.as_ref().or(request.fork.as_ref()) {
+            Some(session_id) if self.remote.is_none() => {
+                Normalizer::for_resume(&self.config_dir(), session_id).await
+            }
+            _ => Normalizer::new(),
         };
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -1756,7 +1827,8 @@ mod tests {
         let harness = ClaudeHarness::new();
         let args = |request: &RunRequest| -> Vec<String> {
             harness
-                .build_command(&PathBuf::from("claude"), request, None)
+                .build_command(&PathBuf::from("claude"), request, None, None)
+                .expect("command")
                 .as_std()
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
@@ -1792,7 +1864,8 @@ mod tests {
         let harness = ClaudeHarness::new();
         let persists = |request: &RunRequest| {
             !harness
-                .build_command(&PathBuf::from("claude"), request, None)
+                .build_command(&PathBuf::from("claude"), request, None, None)
+                .expect("command")
                 .as_std()
                 .get_args()
                 .any(|arg| arg == "--no-session-persistence")
@@ -1820,7 +1893,9 @@ mod tests {
             drop_prompt: None,
             ephemeral: false,
         };
-        let command = ClaudeHarness::new().build_command(&PathBuf::from("claude"), &request, None);
+        let command = ClaudeHarness::new()
+            .build_command(&PathBuf::from("claude"), &request, None, None)
+            .expect("command");
         let entrypoint = command
             .as_std()
             .get_envs()
@@ -1832,6 +1907,62 @@ mod tests {
         assert!(!entrypoint.starts_with("sdk"), "{entrypoint}");
         assert_ne!(entrypoint, "cli");
         assert!(!entrypoint.is_empty());
+    }
+
+    #[test]
+    fn remote_chats_run_claude_on_the_remote_machine_in_the_chat_folder() {
+        let request = RunRequest {
+            prompt: "hi".into(),
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            cwd: "/home/dev/project".into(),
+            permission: PermissionMode::Ask,
+            resume: Some("session-1".into()),
+            fork: None,
+            attachments: Vec::new(),
+            skills: Vec::new(),
+            auto_compact_tokens: None,
+            chrome: false,
+            drop_prompt: None,
+            ephemeral: false,
+        };
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let host = crate::RemoteHost::new("ssh:dev@box", {
+            let seen = seen.clone();
+            move |remote: crate::RemoteCommand| {
+                let local = crate::LocalCommand {
+                    program: "ssh".into(),
+                    args: vec!["dev@box".into()],
+                    env: Vec::new(),
+                };
+                *seen.lock().expect("lock") = Some(remote);
+                Ok(local)
+            }
+        });
+        let command = ClaudeHarness::new()
+            .with_remote(host)
+            .build_command(&PathBuf::from("claude"), &request, None, Some("message-7"))
+            .expect("command");
+        assert_eq!(command.as_std().get_program(), "ssh");
+
+        let remote = seen.lock().expect("lock").take().expect("wrapped command");
+        assert_eq!(remote.program, "sh");
+        assert_eq!(remote.cwd.as_deref(), Some("/home/dev/project"));
+        assert_eq!(remote.args[..3], ["-lc", REMOTE_LAUNCH, "claude"]);
+        for arg in [
+            "--print",
+            "--resume=session-1",
+            "--resume-session-at=message-7",
+        ] {
+            assert!(remote.args.iter().any(|seen| seen == arg), "{arg}");
+        }
+        assert!(
+            remote
+                .env
+                .iter()
+                .any(|(key, value)| key == "CLAUDE_CODE_ENTRYPOINT" && value == ENTRYPOINT)
+        );
     }
 
     #[test]

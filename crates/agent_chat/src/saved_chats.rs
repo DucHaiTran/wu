@@ -26,7 +26,7 @@ pub(crate) fn toggle(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
         workspace.show_toast(
             Toast::new(
                 NotificationId::unique::<SavedChatPicker>(),
-                t!("Agent chats only work in local projects for now.").to_string(),
+                t!("Continuing saved chats only works in local projects for now.").to_string(),
             )
             .autohide(),
             cx,

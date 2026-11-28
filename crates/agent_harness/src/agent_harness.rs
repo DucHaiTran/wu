@@ -104,6 +104,66 @@ pub struct RunControls {
     pub permission: watch::Receiver<PermissionMode>,
 }
 
+/// A command line to run on another machine.
+pub struct RemoteCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<String>,
+}
+
+/// The local command, such as `ssh`, that runs a [`RemoteCommand`] on that machine.
+pub struct LocalCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+type WrapRemoteCommand = dyn Fn(RemoteCommand) -> Result<LocalCommand, String> + Send + Sync;
+
+/// Another machine, such as an SSH host, that agents run on so they use its files and sign-in.
+#[derive(Clone)]
+pub struct RemoteHost {
+    key: String,
+    wrap: std::sync::Arc<WrapRemoteCommand>,
+}
+
+impl RemoteHost {
+    pub fn new(
+        key: impl Into<String>,
+        wrap: impl Fn(RemoteCommand) -> Result<LocalCommand, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            wrap: std::sync::Arc::new(wrap),
+        }
+    }
+
+    /// Identifies the machine across restarts, e.g. `ssh:user@host:22`.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(crate) fn command(&self, remote: RemoteCommand) -> Result<process::Command, HarnessError> {
+        let local = (self.wrap)(remote).map_err(|error| {
+            HarnessError::Protocol(
+                i18n::t!(
+                    "couldn't reach the remote machine: {error}",
+                    error = error
+                )
+                .to_string(),
+            )
+        })?;
+        let mut command = process::command(&local.program);
+        command
+            .args(&local.args)
+            .envs(local.env)
+            // The local working directory doesn't matter; the remote one is part of the command.
+            .current_dir(executable::scratch_dir());
+        Ok(command)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelCatalog {
     pub models: Vec<Model>,

@@ -5,7 +5,7 @@ use crate::{
     chat_view::ChatView,
     session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, SessionSummary},
 };
-use agent_harness::ExternalSession;
+use agent_harness::{ExternalSession, LocalCommand, RemoteCommand, RemoteHost};
 use anyhow::Result;
 use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
@@ -20,6 +20,7 @@ use gpui::{
 };
 use i18n::{n, t, tc};
 use project::Project;
+use remote::{Interactive, RemoteConnectionOptions};
 use settings::{DockSide, Settings as _};
 use std::{
     cell::Cell,
@@ -29,7 +30,7 @@ use std::{
 };
 use time::OffsetDateTime;
 use ui::{Clickable, ContextMenu, IconName, PopoverMenu, Toggleable, Tooltip, prelude::*};
-use util::ResultExt as _;
+use util::{ResultExt as _, paths::PathStyle};
 use workspace::{
     SaveIntent, SplitDirection, Toast, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -105,15 +106,76 @@ pub(crate) fn chat_roots(project: &Entity<Project>, cx: &App) -> Vec<PathBuf> {
         .visible_worktrees(cx)
         .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
         .collect();
-    if roots.is_empty() {
-        vec![paths::home_dir().clone()]
-    } else {
+    if !roots.is_empty() {
         roots
+    } else if project.read(cx).is_via_remote_server() {
+        // The remote shell expands this to the remote home folder.
+        vec![PathBuf::from("~/")]
+    } else {
+        vec![paths::home_dir().clone()]
     }
 }
 
+/// Names a remote machine the same way across restarts, so its chats show up again.
+pub(crate) fn remote_host_key(project: &Entity<Project>, cx: &App) -> Option<String> {
+    let options = project.read(cx).remote_client()?.read(cx).connection_options();
+    Some(match options {
+        RemoteConnectionOptions::Ssh(ssh) => format!("ssh:{}", ssh.connection_string()),
+        RemoteConnectionOptions::Wsl(wsl) => format!("wsl:{}", wsl.distro_name),
+        RemoteConnectionOptions::Docker(docker) => format!("docker:{}", docker.name),
+        // Test-only connections exist when the `remote` crate is built for tests.
+        #[allow(unreachable_patterns)]
+        _ => "remote".to_string(),
+    })
+}
+
+/// `None` for a local project; an error when its remote machine can't run agents right now.
+pub(crate) fn remote_host(project: &Entity<Project>, cx: &App) -> Option<Result<RemoteHost>> {
+    let key = remote_host_key(project, cx)?;
+    let client = project.read(cx).remote_client()?;
+    let client = client.read(cx);
+    if client.path_style() == PathStyle::Windows {
+        return Some(Err(anyhow::anyhow!(
+            t!("Agent chats don't work on remote Windows machines yet.").to_string()
+        )));
+    }
+    let Some(connection) = client.remote_connection() else {
+        return Some(Err(anyhow::anyhow!(
+            t!("Connect to the remote machine to continue this chat.").to_string()
+        )));
+    };
+    Some(Ok(RemoteHost::new(key, move |command: RemoteCommand| {
+        let env: HashMap<String, String> = command.env.into_iter().collect();
+        let template = connection
+            .build_command(
+                Some(command.program),
+                &command.args,
+                &env,
+                command.cwd,
+                None,
+                // The agent talks over piped stdio; a terminal would garble it.
+                Interactive::No,
+            )
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(LocalCommand {
+            program: template.program,
+            args: template.args,
+            env: template.env.into_iter().collect(),
+        })
+    })))
+}
+
 pub(crate) fn store_for(workspace: &Workspace, cx: &mut App) -> Entity<AgentStore> {
-    AgentStore::global(workspace.app_state().languages.clone(), cx)
+    let store = AgentStore::global(workspace.app_state().languages.clone(), cx);
+    register_remote_host(workspace.project(), &store, cx);
+    store
+}
+
+/// Saved chats on a remote machine reopen through the window connected to it.
+pub(crate) fn register_remote_host(project: &Entity<Project>, store: &Entity<AgentStore>, cx: &mut App) {
+    if let Some(Ok(host)) = remote_host(project, cx) {
+        store.update(cx, |store, _| store.register_remote_host(host));
+    }
 }
 
 fn new_chat(
@@ -133,23 +195,33 @@ pub(crate) fn create_session(
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<AgentSession>> {
     let project = workspace.project().clone();
-    if project.read(cx).is_via_remote_server() {
-        workspace.show_toast(
-            Toast::new(
-                NotificationId::unique::<AgentPanel>(),
-                t!("Agent chats only work in local projects for now.").to_string(),
-            )
-            .autohide(),
-            cx,
-        );
-        return None;
-    }
     let cwd = chat_roots(&project, cx)
         .into_iter()
         .next()
         .unwrap_or_else(|| paths::home_dir().clone());
     let store = store_for(workspace, cx);
-    Some(store.update(cx, |store, cx| store.create_session(kind, cwd, cx)))
+    let Some(host) = remote_host(&project, cx) else {
+        return Some(store.update(cx, |store, cx| store.create_session(kind, cwd, cx)));
+    };
+    let created = if kind.runs_on_remote_machines() {
+        host.and_then(|host| {
+            store.update(cx, |store, cx| store.create_remote_session(kind, cwd, host, cx))
+        })
+    } else {
+        Err(anyhow::anyhow!(
+            t!("Only Claude Code chats work in remote projects for now.").to_string()
+        ))
+    };
+    match created {
+        Ok(session) => Some(session),
+        Err(error) => {
+            workspace.show_toast(
+                Toast::new(NotificationId::unique::<AgentPanel>(), format!("{error:#}")).autohide(),
+                cx,
+            );
+            None
+        }
+    }
 }
 
 pub(crate) fn chat_view_for(
@@ -302,6 +374,7 @@ impl AgentPanel {
                         cx.notify();
                     }
                     if this.external_roots != chat_roots(&project, cx) {
+                        register_remote_host(&project, &this.store, cx);
                         this.reload_external_chats(cx);
                     }
                 }),
@@ -340,6 +413,12 @@ impl AgentPanel {
     /// panel is shown or the project's folders change.
     fn reload_external_chats(&mut self, cx: &mut Context<Self>) {
         if !agent_chat_enabled(cx) {
+            return;
+        }
+        // Wu can't read the chats saved on a remote machine yet.
+        if self.project.read(cx).is_via_remote_server() {
+            self.external_chats.clear();
+            self.external_load = None;
             return;
         }
         let enabled = AgentChatSettings::get_global(cx).agents().to_vec();
@@ -1215,7 +1294,8 @@ impl AgentPanel {
         let prefs = store.list_prefs();
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         let searching = !query.is_empty();
-        let in_roots = store.sessions_in(&roots, cx);
+        let remote_host = remote_host_key(&self.project, cx);
+        let in_roots = store.sessions_on(remote_host.as_deref(), &roots, cx);
         let has_any = !in_roots.is_empty();
         let sessions: Vec<Rc<SessionSummary>> = in_roots
             .into_iter()

@@ -1,7 +1,8 @@
 use agent_harness::{
     AcpHarness, AgentEvent, CancellationToken, ClaudeHarness, CodexHarness, DoneStatus,
     ExternalSession, Harness, HarnessId, Model, OpencodeHarness, PermissionMode, ReasoningLevel,
-    RunControls, RunRequest, SkillRef, SlashCommand, Steer, SteerMessage, ToolCall, TurnSettings,
+    RemoteHost, RunControls, RunRequest, SkillRef, SlashCommand, Steer, SteerMessage, ToolCall,
+    TurnSettings,
     UserInputAnswer, UserInputQuestion, usage::PlanUsage,
 };
 use anyhow::{Context as _, Result};
@@ -199,6 +200,18 @@ impl AgentKind {
             }
         }
     }
+
+    /// Only Claude Code can run on a remote machine so far.
+    pub fn runs_on_remote_machines(self) -> bool {
+        self == AgentKind::Claude
+    }
+
+    fn new_remote_harness(self, host: RemoteHost) -> Option<Arc<dyn Harness>> {
+        match self {
+            AgentKind::Claude => Some(Arc::new(ClaudeHarness::new().with_remote(host))),
+            AgentKind::Codex | AgentKind::Opencode | AgentKind::Antigravity => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -265,6 +278,9 @@ pub struct SessionMetadata {
     /// out of the list of chats to continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// The machine the agent runs on, as [`RemoteHost::key`]; `None` runs it on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host: Option<String>,
 }
 
 impl SessionMetadata {
@@ -291,6 +307,7 @@ impl SessionMetadata {
             branch: None,
             dropped_prompt: None,
             imported_from: None,
+            remote_host: None,
         }
     }
 
@@ -2841,6 +2858,8 @@ pub struct AgentStore {
     idle_watch: Option<Task<()>>,
     languages: Arc<LanguageRegistry>,
     harnesses: HashMap<AgentKind, Arc<dyn Harness>>,
+    remote_hosts: HashMap<String, RemoteHost>,
+    remote_harnesses: HashMap<(AgentKind, String), Arc<dyn Harness>>,
     catalogs: HashMap<AgentKind, ModelCatalog>,
     unlisted_models: HashMap<AgentKind, Vec<String>>,
     defaults: HashMap<AgentKind, RunSettings>,
@@ -3110,6 +3129,8 @@ impl AgentStore {
             idle_watch: None,
             languages,
             harnesses: HashMap::default(),
+            remote_hosts: HashMap::default(),
+            remote_harnesses: HashMap::default(),
             catalogs: HashMap::default(),
             unlisted_models: HashMap::default(),
             defaults: HashMap::default(),
@@ -3336,6 +3357,47 @@ impl AgentStore {
             .clone()
     }
 
+    /// Chats on `host` run through its current connection, which changes when it reconnects.
+    pub fn register_remote_host(&mut self, host: RemoteHost) {
+        let key = host.key().to_owned();
+        self.remote_harnesses.retain(|(_, harness_key), _| *harness_key != key);
+        self.remote_hosts.insert(key, host);
+    }
+
+    fn harness_on(&mut self, kind: AgentKind, remote_host: Option<&str>) -> Result<Arc<dyn Harness>> {
+        let Some(key) = remote_host else {
+            return Ok(self.harness(kind));
+        };
+        if let Some(harness) = self.remote_harnesses.get(&(kind, key.to_owned())) {
+            return Ok(harness.clone());
+        }
+        let host = self.remote_hosts.get(key).cloned().with_context(|| {
+            t!("Connect to the remote machine to continue this chat.").to_string()
+        })?;
+        let harness = kind.new_remote_harness(host).with_context(|| {
+            t!(
+                "{agent} can't run on a remote machine yet.",
+                agent = kind.label()
+            )
+            .to_string()
+        })?;
+        self.remote_harnesses
+            .insert((kind, key.to_owned()), harness.clone());
+        Ok(harness)
+    }
+
+    /// Commands and skills are listed per folder, so a folder on a remote machine lists that machine's.
+    fn harness_for_folder(&mut self, kind: AgentKind, cwd: &Path) -> Arc<dyn Harness> {
+        let remote_host = self
+            .sessions
+            .iter()
+            .find(|metadata| metadata.kind == kind && metadata.cwd == cwd)
+            .and_then(|metadata| metadata.remote_host.clone());
+        self.harness_on(kind, remote_host.as_deref())
+            .log_err()
+            .unwrap_or_else(|| self.harness(kind))
+    }
+
     pub fn languages(&self) -> &Arc<LanguageRegistry> {
         &self.languages
     }
@@ -3444,7 +3506,7 @@ impl AgentStore {
         }) {
             return;
         }
-        let harness = self.harness(kind);
+        let harness = self.harness_for_folder(kind, &cwd);
         let discovery = spawn_agent_work(cx, async move { harness.skills(&cwd).await });
         let task = cx.spawn({
             let key = key.clone();
@@ -3488,7 +3550,7 @@ impl AgentStore {
         }) {
             return;
         }
-        let harness = self.harness(kind);
+        let harness = self.harness_for_folder(kind, &cwd);
         let discovery = spawn_agent_work(cx, async move { harness.commands(&cwd).await });
         let task = cx.spawn({
             let key = key.clone();
@@ -3829,10 +3891,21 @@ impl AgentStore {
     }
 
     pub fn sessions_in(&self, roots: &[PathBuf], cx: &App) -> Vec<SessionSummary> {
+        self.sessions_on(None, roots, cx)
+    }
+
+    /// Chats in `roots` on `remote_host`, or on this machine when it is `None`.
+    pub fn sessions_on(
+        &self,
+        remote_host: Option<&str>,
+        roots: &[PathBuf],
+        cx: &App,
+    ) -> Vec<SessionSummary> {
         let all_projects = self.list_prefs.all_projects;
         let mut summaries: Vec<SessionSummary> = self
             .sessions
             .iter()
+            .filter(|metadata| metadata.remote_host.as_deref() == remote_host)
             .filter(|metadata| all_projects || metadata.is_in(roots))
             .map(|metadata| {
                 let live = self.live.get(&metadata.id).map(|session| session.read(cx));
@@ -4017,6 +4090,7 @@ impl AgentStore {
                 metadata.side_chat = side_chat;
                 metadata.project_root = parent_metadata.project_root.clone();
                 metadata.branch = parent_metadata.branch.clone();
+                metadata.remote_host = parent_metadata.remote_host.clone();
                 metadata.fork_context = fork_context(&entries);
                 if !parent_working {
                     metadata.fork_source = parent_metadata.native_session_id.clone();
@@ -4041,7 +4115,7 @@ impl AgentStore {
                     text: notice.to_string(),
                     is_error: false,
                 });
-                Ok(this.insert_session(metadata, SavedTranscript::EntriesOnly(entries), cx))
+                this.insert_session(metadata, SavedTranscript::EntriesOnly(entries), cx)
             })?
         })
     }
@@ -4051,10 +4125,10 @@ impl AgentStore {
         metadata: SessionMetadata,
         saved: SavedTranscript,
         cx: &mut Context<Self>,
-    ) -> Entity<AgentSession> {
+    ) -> Result<Entity<AgentSession>> {
         let languages = self.languages.clone();
         let directory = self.directory.clone();
-        let harness = self.harness(metadata.kind);
+        let harness = self.harness_on(metadata.kind, metadata.remote_host.as_deref())?;
         let session = cx.new(|cx| {
             let mut session =
                 AgentSession::new(directory, harness, metadata.clone(), saved, languages, cx);
@@ -4064,7 +4138,7 @@ impl AgentStore {
         self.sessions.push(metadata);
         self.sort();
         self.track(session.clone(), cx);
-        session
+        Ok(session)
     }
 
     /// Chats the agent's own app saved for `cwd`, minus the ones Wu runs itself.
@@ -4125,12 +4199,12 @@ impl AgentStore {
                 metadata.imported_from = Some(external.id.clone());
                 metadata.fork_source = Some(external.id);
                 let session =
-                    this.insert_session(metadata, SavedTranscript::EntriesOnly(Vec::new()), cx);
+                    this.insert_session(metadata, SavedTranscript::EntriesOnly(Vec::new()), cx)?;
                 session.update(cx, |session, cx| {
                     session.load_external_history(events, kind.label().to_owned(), cx)
                 });
-                session
-            })
+                Ok(session)
+            })?
         })
     }
 
@@ -4154,9 +4228,33 @@ impl AgentStore {
         let mut metadata = SessionMetadata::new(kind, cwd, self.new_chat_settings(kind, cx));
         metadata.project_root = project_root.filter(|root| *root != metadata.cwd);
         metadata.branch = branch;
+        let harness = self.harness(kind);
+        self.start_session(metadata, harness, cx)
+    }
+
+    /// A chat whose agent runs on `host`, in `cwd` on that machine.
+    pub fn create_remote_session(
+        &mut self,
+        kind: AgentKind,
+        cwd: PathBuf,
+        host: RemoteHost,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<AgentSession>> {
+        let mut metadata = SessionMetadata::new(kind, cwd, self.new_chat_settings(kind, cx));
+        metadata.remote_host = Some(host.key().to_owned());
+        self.register_remote_host(host);
+        let harness = self.harness_on(kind, metadata.remote_host.as_deref())?;
+        Ok(self.start_session(metadata, harness, cx))
+    }
+
+    fn start_session(
+        &mut self,
+        metadata: SessionMetadata,
+        harness: Arc<dyn Harness>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
         let languages = self.languages.clone();
         let directory = self.directory.clone();
-        let harness = self.harness(kind);
         let session = cx.new(|cx| {
             AgentSession::new(
                 directory,
@@ -4212,7 +4310,7 @@ impl AgentStore {
                     anyhow::bail!("chat {} was deleted", metadata.id);
                 }
                 let languages = this.languages.clone();
-                let harness = this.harness(metadata.kind);
+                let harness = this.harness_on(metadata.kind, metadata.remote_host.as_deref())?;
                 let pending_write = this.metadata_writes.remove(&metadata.id);
                 let session = cx.new(|cx| {
                     let mut session =
