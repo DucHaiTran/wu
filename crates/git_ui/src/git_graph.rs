@@ -23,8 +23,8 @@ use git::{
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, ClickEvent, ClipboardItem, DefiniteLength,
     DismissEvent, DragMoveEvent, ElementId, Empty, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollHandle, ScrollStrategy,
-    ScrollWheelEvent, SharedString, Subscription, Task, TextStyleRefinement,
+    FontWeight, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollHandle,
+    ScrollStrategy, ScrollWheelEvent, SharedString, Subscription, Task, TextStyleRefinement,
     UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, point, prelude::*,
     px, uniform_list,
 };
@@ -76,6 +76,8 @@ use workspace::{
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(3.5);
 const FOCUSED_BRANCH_COMMIT_CIRCLE_RADIUS: Pixels = px(5.);
+/// Space between the checked out commit's dot and the ring around it.
+const HEAD_RING_GAP: Pixels = px(3.);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
 const FOCUSED_BRANCH_LINE_WIDTH: Pixels = px(3.5);
 // Lines are painted in ascending layer order, so the focused branch's lines go on top of the others.
@@ -1705,8 +1707,9 @@ fn draw_commit_circle(
     }
 }
 
-/// Marks the uncommitted changes, which aren't a commit yet, with a hollow circle.
-fn draw_uncommitted_changes_marker(
+/// A hollow circle: the uncommitted changes, which aren't a commit yet, and the ring around the
+/// checked out commit.
+fn draw_commit_ring(
     center_x: Pixels,
     center_y: Pixels,
     radius: Pixels,
@@ -3021,9 +3024,19 @@ impl GitGraph {
     /// Checks whether a ref name from git's `%D` decoration
     ///  format refers to the currently checked-out branch.
     fn is_head_ref(ref_name: &str, head_branch_name: &Option<SharedString>) -> bool {
-        head_branch_name.as_ref().is_some_and(|head| {
-            ref_name == head.as_ref() || ref_name.strip_prefix("HEAD -> ") == Some(head.as_ref())
-        })
+        ref_name == "HEAD"
+            || head_branch_name.as_ref().is_some_and(|head| {
+                ref_name == head.as_ref()
+                    || ref_name.strip_prefix("HEAD -> ") == Some(head.as_ref())
+            })
+    }
+
+    /// Whether the commit is the checked out one, as decorated in the log.
+    fn is_head_commit(commit: &InitialGraphCommitData) -> bool {
+        commit
+            .ref_names
+            .iter()
+            .any(|decoration| decoration.as_str() == "HEAD" || decoration.starts_with("HEAD -> "))
     }
 
     /// Extracts a ref name (branch, remote ref, or tag) from a decoration in
@@ -3055,8 +3068,10 @@ impl GitGraph {
             .map(|chip| {
                 if is_head {
                     chip.icon(IconName::Check)
-                        .bg_color(accent_color.opacity(0.25))
-                        .border_color(accent_color.opacity(0.5))
+                        .icon_color(Color::Custom(gpui::white()))
+                        .label_color(Color::Custom(gpui::white()))
+                        .bg_color(accent_color)
+                        .border_color(accent_color)
                 } else {
                     chip.bg_color(accent_color.opacity(0.08))
                         .border_color(accent_color.opacity(0.25))
@@ -3189,6 +3204,7 @@ impl GitGraph {
                     .unwrap_or_else(|| accent_colors.0.first().copied().unwrap_or_default());
 
                 let is_selected = self.selected_entry_idx == Some(idx);
+                let is_head_commit = Self::is_head_commit(&commit.data);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
                 let column_label = |label: SharedString| {
                     Label::new(label)
@@ -3228,7 +3244,13 @@ impl GitGraph {
                         })
                         .unwrap_or_default();
                     HighlightedLabel::from_ranges(subject, highlight_ranges)
-                        .when(!is_selected, |c| c.color(Color::Muted))
+                        .when(!is_selected && !is_head_commit, |c| c.color(Color::Muted))
+                        .when(is_head_commit, |c| c.weight(FontWeight::BOLD))
+                        .truncate()
+                        .into_any_element()
+                } else if is_head_commit {
+                    Label::new(subject)
+                        .weight(FontWeight::BOLD)
                         .truncate()
                         .into_any_element()
                 } else {
@@ -5398,17 +5420,20 @@ impl GitGraph {
                         };
 
                         if row.data.sha.is_zero() {
-                            draw_uncommitted_changes_marker(
-                                commit_x,
-                                row_y_center,
-                                radius,
-                                row_color,
-                                window,
-                            );
+                            draw_commit_ring(commit_x, row_y_center, radius, row_color, window);
                         } else if stash_oids.contains(&row.data.sha) {
                             draw_stash_marker(commit_x, row_y_center, radius, row_color, window);
                         } else {
                             draw_commit_circle(commit_x, row_y_center, radius, row_color, window);
+                            if Self::is_head_commit(&row.data) {
+                                draw_commit_ring(
+                                    commit_x,
+                                    row_y_center,
+                                    radius + HEAD_RING_GAP,
+                                    row_color,
+                                    window,
+                                );
+                            }
                         }
                     }
 
