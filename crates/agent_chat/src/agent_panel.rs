@@ -3,14 +3,13 @@ use crate::{
     NewCodexChat, NewOpencodeChat, ToggleFocus,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash, working_animation},
     chat_view::ChatView,
-    session::{
-        AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ContinueMode, SessionSummary,
-    },
+    session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ContinueMode, SessionSummary},
 };
 use agent_harness::{ExternalSession, LocalCommand, OpenElsewhere, RemoteCommand, RemoteHost};
 use anyhow::Result;
 use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
+use futures::channel::oneshot;
 use gpui::{
     Action, AnimationExt as _, AnyElement, App, AsyncWindowContext, Bounds, ClickEvent,
     ClipboardItem, Context, CursorStyle, DismissEvent, EdgeFade, Element, ElementId, Entity,
@@ -34,7 +33,7 @@ use time::OffsetDateTime;
 use ui::{Clickable, ContextMenu, IconName, PopoverMenu, Toggleable, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathStyle};
 use workspace::{
-    SaveIntent, SplitDirection, Toast, Workspace,
+    ModalView, SaveIntent, SplitDirection, Toast, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
     notifications::NotificationId,
 };
@@ -120,7 +119,11 @@ pub(crate) fn chat_roots(project: &Entity<Project>, cx: &App) -> Vec<PathBuf> {
 
 /// Names a remote machine the same way across restarts, so its chats show up again.
 pub(crate) fn remote_host_key(project: &Entity<Project>, cx: &App) -> Option<String> {
-    let options = project.read(cx).remote_client()?.read(cx).connection_options();
+    let options = project
+        .read(cx)
+        .remote_client()?
+        .read(cx)
+        .connection_options();
     Some(match options {
         RemoteConnectionOptions::Ssh(ssh) => format!("ssh:{}", ssh.connection_string()),
         RemoteConnectionOptions::Wsl(wsl) => format!("wsl:{}", wsl.distro_name),
@@ -174,7 +177,11 @@ pub(crate) fn store_for(workspace: &Workspace, cx: &mut App) -> Entity<AgentStor
 }
 
 /// Saved chats on a remote machine reopen through the window connected to it.
-pub(crate) fn register_remote_host(project: &Entity<Project>, store: &Entity<AgentStore>, cx: &mut App) {
+pub(crate) fn register_remote_host(
+    project: &Entity<Project>,
+    store: &Entity<AgentStore>,
+    cx: &mut App,
+) {
     if let Some(Ok(host)) = remote_host(project, cx) {
         store.update(cx, |store, _| store.register_remote_host(host));
     }
@@ -206,13 +213,21 @@ fn open_places(open: &[OpenElsewhere]) -> String {
     places.join(", ")
 }
 
-fn show_open_error(workspace: &WeakEntity<Workspace>, error: anyhow::Error, cx: &mut AsyncWindowContext) {
+fn show_open_error(
+    workspace: &WeakEntity<Workspace>,
+    error: anyhow::Error,
+    cx: &mut AsyncWindowContext,
+) {
     workspace
         .update(cx, |workspace, cx| {
             workspace.show_toast(
                 Toast::new(
                     NotificationId::unique::<AgentPanel>(),
-                    t!("Couldn't open the chat: {error}", error = format!("{error:#}")).to_string(),
+                    t!(
+                        "Couldn't open the chat: {error}",
+                        error = format!("{error:#}")
+                    )
+                    .to_string(),
                 ),
                 cx,
             )
@@ -235,12 +250,14 @@ pub(crate) fn continue_saved_chat(
         remote_host,
         session,
     } = chat;
+    let suggested_copy_name = fork_name(&session.title);
     let check = store.update(cx, |store, cx| {
         store.open_elsewhere(kind, remote_host.clone(), session.id.clone(), cx)
     });
     window
         .spawn(cx, async move |cx| {
             let opening = async {
+                let mut copy_name = None;
                 let mode = match check.await {
                     Err(error) => {
                         // Not knowing where the chat is open, a copy can't clash with anything.
@@ -273,7 +290,15 @@ pub(crate) fn continue_saved_chat(
                                     .await?;
                                 ContinueMode::Continue
                             }
-                            Some(1) => ContinueMode::Copy,
+                            Some(1) => {
+                                let Some(name) =
+                                    ask_copy_name(&workspace, suggested_copy_name, cx).await?
+                                else {
+                                    return Ok(None);
+                                };
+                                copy_name = Some(name);
+                                ContinueMode::Copy
+                            }
                             _ => return Ok(None),
                         }
                     }
@@ -283,6 +308,9 @@ pub(crate) fn continue_saved_chat(
                         store.continue_external(kind, root, remote_host, session, mode, cx)
                     })
                     .await?;
+                if let Some(name) = copy_name {
+                    rename_copy(&store, &continued, name, cx);
+                }
                 anyhow::Ok(Some(continued))
             };
             match opening.await {
@@ -299,6 +327,117 @@ pub(crate) fn continue_saved_chat(
             };
         })
         .detach();
+}
+
+/// The name suggested for a copy of a chat. Like VS Code, a copy of a copy gets "-Fork" again.
+fn fork_name(title: &str) -> String {
+    format!("{title}-Fork")
+}
+
+fn chat_title(store: &Entity<AgentStore>, id: &str, cx: &App) -> String {
+    store
+        .read(cx)
+        .sessions_metadata()
+        .find(|metadata| metadata.id == id)
+        .map(|metadata| metadata.title.clone())
+        .unwrap_or_default()
+}
+
+/// Asks for the name of a chat's copy, or `None` when the copy is canceled.
+async fn ask_copy_name(
+    workspace: &WeakEntity<Workspace>,
+    suggested: String,
+    cx: &mut AsyncWindowContext,
+) -> Result<Option<String>> {
+    let (answer, name) = oneshot::channel();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.toggle_modal(window, cx, |window, cx| {
+            CopyNameModal::new(suggested, answer, window, cx)
+        });
+    })?;
+    Ok(name.await.ok())
+}
+
+fn rename_copy(
+    store: &Entity<AgentStore>,
+    session: &Entity<AgentSession>,
+    name: String,
+    cx: &mut AsyncWindowContext,
+) {
+    let id = session.read_with(cx, |session, _| session.metadata().id.clone());
+    store.update(cx, |store, cx| store.rename_session(&id, name, cx));
+}
+
+/// Asks for the name of a chat's copy before it is made.
+struct CopyNameModal {
+    editor: Entity<Editor>,
+    answer: Option<oneshot::Sender<String>>,
+}
+
+impl CopyNameModal {
+    fn new(
+        suggested: String,
+        answer: oneshot::Sender<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_text(suggested, window, cx);
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor
+        });
+        Self {
+            editor,
+            answer: Some(answer),
+        }
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        let name = self.editor.read(cx).text(cx).trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(answer) = self.answer.take() {
+            answer.send(name).ok();
+        }
+        cx.emit(DismissEvent);
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+}
+
+impl EventEmitter<DismissEvent> for CopyNameModal {}
+impl ModalView for CopyNameModal {}
+
+impl Focusable for CopyNameModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl Render for CopyNameModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .key_context("CopyNameModal")
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .elevation_2(cx)
+            .w(rems(34.))
+            .child(
+                h_flex()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .w_full()
+                    .gap_1p5()
+                    .child(Icon::new(IconName::Copy).size(IconSize::XSmall))
+                    .child(Headline::new(t!("Name the Copy")).size(HeadlineSize::XSmall)),
+            )
+            .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
+    }
 }
 
 /// Opens one of Wu's own chats, first asking what to do when another program has it open.
@@ -319,6 +458,7 @@ fn open_wu_chat(
             })
             .flatten()
     });
+    let suggested_copy_name = fork_name(&chat_title(&store, &id, cx));
     let check = native.map(|(kind, remote_host, native)| {
         let check = store.update(cx, |store, cx| {
             store.open_elsewhere(kind, remote_host.clone(), native, cx)
@@ -328,7 +468,7 @@ fn open_wu_chat(
     window
         .spawn(cx, async move |cx| {
             let opening = async {
-                let mut copy = false;
+                let mut copy_name = None;
                 if let Some((kind, remote_host, check)) = check {
                     match check.await {
                         Err(error) => log::warn!("couldn't check where the chat is open: {error:#}"),
@@ -357,16 +497,25 @@ fn open_wu_chat(
                                         })
                                         .await?;
                                 }
-                                Some(1) => copy = true,
+                                Some(1) => {
+                                    let Some(name) =
+                                        ask_copy_name(&workspace, suggested_copy_name, cx).await?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    copy_name = Some(name);
+                                }
                                 _ => return Ok(None),
                             }
                         }
                     }
                 }
-                let session = if copy {
-                    store
+                let session = if let Some(name) = copy_name {
+                    let session = store
                         .update(cx, |store, cx| store.fork_session(&id, false, cx))
-                        .await?
+                        .await?;
+                    rename_copy(&store, &session, name, cx);
+                    session
                 } else {
                     store.update(cx, |store, cx| store.open_session(&id, cx)).await?
                 };
@@ -415,7 +564,9 @@ pub(crate) fn create_session(
     };
     let created = if kind.runs_on_remote_machines() {
         host.and_then(|host| {
-            store.update(cx, |store, cx| store.create_remote_session(kind, cwd, host, cx))
+            store.update(cx, |store, cx| {
+                store.create_remote_session(kind, cwd, host, cx)
+            })
         })
     } else {
         Err(anyhow::anyhow!(
@@ -668,14 +819,14 @@ impl AgentPanel {
             let mut chats = Vec::new();
             for (kind, root, listing) in listings {
                 match listing.await {
-                    Ok(sessions) => chats.extend(sessions.into_iter().map(|session| {
-                        ExternalChat {
+                    Ok(sessions) => {
+                        chats.extend(sessions.into_iter().map(|session| ExternalChat {
                             kind,
                             root: root.clone(),
                             remote_host: remote_host.clone(),
                             session,
-                        }
-                    })),
+                        }))
+                    }
                     Err(error) => {
                         log::info!("{} saved chats unavailable: {error:#}", kind.label())
                     }
@@ -716,15 +867,21 @@ impl AgentPanel {
     }
 
     fn fork(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self
-            .store
-            .update(cx, |store, cx| store.fork_session(&id, false, cx));
+        let suggested_name = fork_name(&chat_title(&self.store, &id, cx));
+        let store = self.store.clone();
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let session = task.await?;
+            let Some(name) = ask_copy_name(&workspace, suggested_name, cx).await? else {
+                return anyhow::Ok(());
+            };
+            let session = store
+                .update(cx, |store, cx| store.fork_session(&id, false, cx))
+                .await?;
+            rename_copy(&store, &session, name, cx);
             workspace.update_in(cx, |workspace, window, cx| {
                 open_chat_in(workspace, session, false, window, cx)
-            })
+            })?;
+            anyhow::Ok(())
         })
         .detach_and_log_err(cx);
     }
@@ -1041,9 +1198,9 @@ impl AgentPanel {
                                 IconName::RotateCw,
                                 t!("Refresh Chats"),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_external_chats(true, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.refresh_external_chats(true, cx)),
+                            ),
                         )
                     })
                     .child(self.new_chat_menu()),
@@ -1541,7 +1698,8 @@ impl AgentPanel {
                 .copied()
                 .filter(|chat| Self::external_matches_search(chat, &query))
                 .collect();
-            let collapsed = !searching && prefs.collapsed_sections.iter().any(|id| id == EXTERNAL_KEY);
+            let collapsed =
+                !searching && prefs.collapsed_sections.iter().any(|id| id == EXTERNAL_KEY);
             let shown = if collapsed {
                 0
             } else if searching {
