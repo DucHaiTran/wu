@@ -4420,7 +4420,7 @@ fn window_and_layout_page() -> SettingsPage {
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {
-                    placeholder: Some("${projectName}${separator}${fileName}"),
+                    placeholder: Some("${appName}${separator}${projectName}${separator}${fileName}"),
                     ..Default::default()
                 })),
                 files: USER,

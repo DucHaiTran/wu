@@ -152,7 +152,7 @@ pub struct WorkspaceSettingsContent {
     /// but literal text is preserved.
     /// If the template renders to nothing, the default template is used instead.
     ///
-    /// Default: `${projectName}${separator}${fileName}`
+    /// Default: `${appName}${separator}${projectName}${separator}${fileName}`
     pub window_title_format: Option<String>,
     /// String substituted for `${separator}` in the window title format.
     /// Include any surrounding whitespace in the value.

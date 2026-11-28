@@ -9,6 +9,22 @@ use semver::Version;
 
 const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
+/// A `release-fast` build run straight from its `target` folder shares the dev channel with the
+/// installed dev build, so it gets its own name to tell the two apart in the taskbar and title.
+static RUNS_FROM_RELEASE_FAST_BUILD: LazyLock<bool> = LazyLock::new(|| {
+    env::current_exe().is_ok_and(|exe| {
+        let mut folders = exe
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase());
+        let mut previous = None;
+        folders.any(|folder| {
+            let found = previous.as_deref() == Some("target") && folder == "release-fast";
+            previous = Some(folder);
+            found
+        })
+    })
+});
+
 /// stable | dev
 pub static RELEASE_CHANNEL_NAME: LazyLock<String> = LazyLock::new(|| {
     if cfg!(debug_assertions) {
@@ -191,6 +207,9 @@ impl ReleaseChannel {
 
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
+        if *RUNS_FROM_RELEASE_FAST_BUILD {
+            return "Wu Fast R";
+        }
         match self {
             ReleaseChannel::Dev => "Wu Dev",
             ReleaseChannel::Stable => "Wu",
