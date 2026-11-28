@@ -11,6 +11,7 @@ const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
 /// A `release-fast` build run straight from its `target` folder shares the dev channel with the
 /// installed dev build, so it gets its own name to tell the two apart in the taskbar and title.
+/// Copies of earlier `release-fast` builds are kept under `wu-builds\fast` and get the same name.
 static RUNS_FROM_RELEASE_FAST_BUILD: LazyLock<bool> = LazyLock::new(|| {
     env::current_exe().is_ok_and(|exe| {
         let mut folders = exe
@@ -18,7 +19,10 @@ static RUNS_FROM_RELEASE_FAST_BUILD: LazyLock<bool> = LazyLock::new(|| {
             .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase());
         let mut previous = None;
         folders.any(|folder| {
-            let found = previous.as_deref() == Some("target") && folder == "release-fast";
+            let found = matches!(
+                (previous.as_deref(), folder.as_str()),
+                (Some("target"), "release-fast") | (Some("wu-builds"), "fast")
+            );
             previous = Some(folder);
             found
         })
@@ -233,7 +237,6 @@ impl ReleaseChannel {
             ReleaseChannel::Stable => "me.farshed.Wu",
         }
     }
-
 
     /// Returns the Zed docs URL for this [`ReleaseChannel`] for the given
     /// `slug`.

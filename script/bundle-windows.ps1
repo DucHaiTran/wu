@@ -185,6 +185,27 @@ function CollectFiles {
     }
 }
 
+# target\<SetupName>.exe is replaced by every build, and auto-update looks for that exact name on a
+# release, so local builds also keep a copy named after their version that later builds never replace.
+function ArchiveInstaller {
+    Param([string]$SetupName)
+
+    $archiveDir = if ($env:WU_INSTALLER_ARCHIVE_DIR) {
+        $env:WU_INSTALLER_ARCHIVE_DIR
+    } else {
+        Join-Path (Split-Path $workspace -Parent) "wu-builds"
+    }
+    New-Item -Path $archiveDir -ItemType Directory -Force | Out-Null
+
+    $baseName = $SetupName -replace "-$Architecture$", "-$env:RELEASE_VERSION-$Architecture"
+    $archivePath = Join-Path $archiveDir "$baseName.exe"
+    if (Test-Path $archivePath) {
+        $archivePath = Join-Path $archiveDir "$baseName-$(Get-Date -Format 'yyyyMMdd-HHmm').exe"
+    }
+    Copy-Item -Path "$workspace\target\$SetupName.exe" -Destination $archivePath
+    Write-Host "Kept a copy of the installer at $archivePath"
+}
+
 function BuildInstaller {
     $issFilePath = "$innoDir\zed.iss"
     switch ($channel) {
@@ -268,6 +289,8 @@ function BuildInstaller {
         Write-Host "Inno Setup successfully compiled the installer"
         if ($env:GITHUB_ENV) {
             Write-Output "SETUP_PATH=target/$appSetupName.exe" >> $env:GITHUB_ENV
+        } else {
+            ArchiveInstaller -SetupName $appSetupName
         }
         $script:buildSuccess = $true
     }
