@@ -27,11 +27,13 @@ fn saved_sessions_skip_children_and_default_titles() {
             ExternalSession {
                 id: "new".into(),
                 title: "Untitled chat".into(),
+                custom_title: None,
                 updated_at: 5_000
             },
             ExternalSession {
                 id: "old".into(),
                 title: "Fix login".into(),
+                custom_title: None,
                 updated_at: 1_000
             },
         ]

@@ -487,6 +487,7 @@ pub(crate) fn external_sessions(page: &Value) -> Vec<ExternalSession> {
             Some(ExternalSession {
                 id,
                 title,
+                custom_title: None,
                 updated_at,
             })
         })
@@ -776,11 +777,13 @@ mod tests {
                 ExternalSession {
                     id: "t1".into(),
                     title: "Named".into(),
+                    custom_title: None,
                     updated_at: 20
                 },
                 ExternalSession {
                     id: "t2".into(),
                     title: "First line".into(),
+                    custom_title: None,
                     updated_at: 10
                 },
             ]

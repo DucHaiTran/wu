@@ -28,7 +28,7 @@ use std::{
     cell::Cell,
     path::{Path, PathBuf},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use time::OffsetDateTime;
 use ui::{Clickable, ContextMenu, IconName, PopoverMenu, Toggleable, Tooltip, prelude::*};
@@ -523,6 +523,7 @@ pub struct AgentPanel {
     external_chats: Vec<ExternalChat>,
     external_roots: Vec<PathBuf>,
     external_load: Option<Task<()>>,
+    external_listed_at: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -539,6 +540,8 @@ struct ExternalChat {
 /// other agents have to be started to list theirs.
 const LISTED_EXTERNAL_AGENTS: &[AgentKind] = &[AgentKind::Claude];
 const MAX_EXTERNAL_ROWS: usize = 10;
+/// Switching windows back and forth shouldn't list the chats again each time.
+const EXTERNAL_RELIST_INTERVAL: Duration = Duration::from_secs(5);
 
 impl AgentPanel {
     pub async fn load(
@@ -600,6 +603,12 @@ impl AgentPanel {
                         cx.notify();
                     }
                 }),
+                // Chats are often renamed or started in another window, then Wu is switched back to.
+                cx.observe_window_activation(window, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.refresh_external_chats(false, cx);
+                    }
+                }),
             ],
             workspace: workspace.downgrade(),
             project,
@@ -615,17 +624,28 @@ impl AgentPanel {
             external_chats: Vec::new(),
             external_roots: Vec::new(),
             external_load: None,
+            external_listed_at: None,
         };
         panel.reload_external_chats(cx);
         panel
     }
 
+    fn refresh_external_chats(&mut self, force: bool, cx: &mut Context<Self>) {
+        let listed_recently = self
+            .external_listed_at
+            .is_some_and(|listed_at| listed_at.elapsed() < EXTERNAL_RELIST_INTERVAL);
+        if force || !listed_recently {
+            self.reload_external_chats(cx);
+        }
+    }
+
     /// Chats started outside Wu change behind its back, so they are listed again whenever the
-    /// panel is shown or the project's folders change.
+    /// panel is shown, Wu's window is switched back to, or the project's folders change.
     fn reload_external_chats(&mut self, cx: &mut Context<Self>) {
         if !agent_chat_enabled(cx) {
             return;
         }
+        self.external_listed_at = Some(Instant::now());
         let enabled = AgentChatSettings::get_global(cx).agents().to_vec();
         let roots = chat_roots(&self.project, cx);
         self.external_roots = roots.clone();
@@ -1014,6 +1034,18 @@ impl AgentPanel {
                             }),
                         ),
                     )
+                    .when(!self.showing_saved, |this| {
+                        this.child(
+                            HeaderButton::new(
+                                "agent-panel-refresh",
+                                IconName::RotateCw,
+                                t!("Refresh Chats"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_external_chats(true, cx)
+                            })),
+                        )
+                    })
                     .child(self.new_chat_menu()),
             )
             .child(

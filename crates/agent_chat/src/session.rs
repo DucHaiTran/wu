@@ -290,6 +290,10 @@ pub struct SessionMetadata {
     /// The machine the agent runs on, as [`RemoteHost::key`]; `None` runs it on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_host: Option<String>,
+    /// The agent-side name last taken over from the agent's own app, so a later rename in Wu
+    /// isn't undone until the chat is renamed there again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_custom_title: Option<String>,
 }
 
 impl SessionMetadata {
@@ -317,6 +321,7 @@ impl SessionMetadata {
             dropped_prompt: None,
             imported_from: None,
             remote_host: None,
+            synced_custom_title: None,
         }
     }
 
@@ -4168,7 +4173,8 @@ impl AgentStore {
         let listing = spawn_agent_work(cx, async move { harness.external_sessions(&cwd).await });
         cx.spawn(async move |this, cx| {
             let sessions = listing.await??;
-            this.read_with(cx, |this, _| {
+            this.update(cx, |this, cx| {
+                this.take_agent_renames(&sessions, cx);
                 let own = this.agent_session_ids();
                 sessions
                     .into_iter()
@@ -4176,6 +4182,33 @@ impl AgentStore {
                     .collect()
             })
         })
+    }
+
+    /// Renaming a chat in the agent's own app, such as with `/rename` in the CLI, renames Wu's
+    /// chat on the same agent session too.
+    fn take_agent_renames(&mut self, sessions: &[ExternalSession], cx: &mut Context<Self>) {
+        let renamed: Vec<(String, String)> = sessions
+            .iter()
+            .filter_map(|session| {
+                let custom = session.custom_title.as_ref()?;
+                let metadata = self
+                    .sessions
+                    .iter()
+                    .find(|metadata| metadata.native_session_id.as_deref() == Some(&session.id))?;
+                (metadata.synced_custom_title.as_ref() != Some(custom))
+                    .then(|| (metadata.id.clone(), custom.clone()))
+            })
+            .collect();
+        for (id, custom) in renamed {
+            self.update_session_metadata(
+                &id,
+                |metadata| {
+                    metadata.title = agent_title(&custom);
+                    metadata.synced_custom_title = Some(custom);
+                },
+                cx,
+            );
+        }
     }
 
     /// The agent's own ids for chats Wu runs. Chats Wu only continued stay listed: like the CLI's
@@ -6731,6 +6764,47 @@ done
         let saved = serde_json::to_string(&metadata).expect("encode metadata");
         let loaded: SessionMetadata = serde_json::from_str(&saved).expect("decode metadata");
         assert_eq!(loaded.imported_from.as_deref(), Some("from-terminal"));
+    }
+
+    #[gpui::test]
+    async fn renames_in_the_agents_own_app_rename_wus_chat_once(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let id = session_id(&session, cx);
+        store.update(cx, |store, cx| {
+            store.update_session_metadata(
+                &id,
+                |metadata| metadata.native_session_id = Some("agent-1".into()),
+                cx,
+            )
+        });
+        let listed = |custom: &str| {
+            vec![ExternalSession {
+                id: "agent-1".into(),
+                title: custom.into(),
+                custom_title: Some(custom.into()),
+                updated_at: 0,
+            }]
+        };
+        let title = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            session.read_with(cx, |session, _| session.metadata().title.clone())
+        };
+
+        store.update(cx, |store, cx| store.take_agent_renames(&listed("Named in the CLI"), cx));
+        assert_eq!(title(cx), "Named in the CLI");
+
+        store.update(cx, |store, cx| {
+            store.rename_session(&id, "Named in Wu".to_string(), cx)
+        });
+        store.update(cx, |store, cx| store.take_agent_renames(&listed("Named in the CLI"), cx));
+        assert_eq!(title(cx), "Named in Wu", "an old CLI name doesn't undo Wu's rename");
+
+        store.update(cx, |store, cx| store.take_agent_renames(&listed("Renamed again"), cx));
+        assert_eq!(title(cx), "Renamed again");
     }
 
     #[gpui::test]

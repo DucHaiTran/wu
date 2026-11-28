@@ -264,6 +264,7 @@ pub(super) fn external_sessions(list: &Value) -> Vec<ExternalSession> {
             Some(ExternalSession {
                 id,
                 title,
+                custom_title: None,
                 updated_at,
             })
         })

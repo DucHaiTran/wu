@@ -2201,15 +2201,19 @@ mod tests {
              {{\"type\":\"user\",\"message\":{{\"content\":\"Hello\"}}}}\n\
              {marker}empty-chat\t300\n\
              {marker}bad id!\t400\n\
-             {{\"type\":\"user\",\"message\":{{\"content\":\"Hi\"}}}}\n"
+             {{\"type\":\"user\",\"message\":{{\"content\":\"Hi\"}}}}\n\
+             {marker}renamed-chat\t50\n\
+             {{\"type\":\"user\",\"message\":{{\"content\":\"Question\"}}}}\n\
+             {{\"type\":\"custom-title\",\"customTitle\":\"My name\"}}\n"
         );
         let sessions = history::sessions_from_listing(listing.as_bytes());
-        let found: Vec<(&str, &str, i64)> = sessions
+        let found: Vec<(&str, &str, Option<&str>, i64)> = sessions
             .iter()
             .map(|session| {
                 (
                     session.id.as_str(),
                     session.title.as_str(),
+                    session.custom_title.as_deref(),
                     session.updated_at,
                 )
             })
@@ -2217,8 +2221,9 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("new-chat", "Named by Claude", 200),
-                ("old-chat", "First question", 100),
+                ("new-chat", "Named by Claude", None, 200),
+                ("old-chat", "First question", None, 100),
+                ("renamed-chat", "My name", Some("My name"), 50),
             ]
         );
     }

@@ -427,6 +427,7 @@ pub(super) fn external_sessions(page: &Value) -> Vec<ExternalSession> {
             Some(ExternalSession {
                 id,
                 title: title.to_owned(),
+                custom_title: None,
                 updated_at,
             })
         })
@@ -719,6 +720,7 @@ mod tests {
             vec![ExternalSession {
                 id: "a".into(),
                 title: "Run Shell Command".into(),
+                custom_title: None,
                 updated_at: 1_795_282_126,
             }]
         );

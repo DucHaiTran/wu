@@ -47,11 +47,12 @@ pub(crate) fn sessions_from_listing(listing: &[u8]) -> Vec<ExternalSession> {
     let mut finish = |current: Option<(String, i64, Vec<Value>)>| {
         if let Some((id, updated_at, records)) = current
             && valid_session_id(&id)
-            && let Some(title) = session_title(&records)
+            && let Some(ChatTitle { title, custom }) = chat_title(&records)
         {
             sessions.push(ExternalSession {
                 id,
                 title,
+                custom_title: custom,
                 updated_at,
             });
         }
@@ -333,8 +334,15 @@ fn title_records(path: &Path) -> std::io::Result<Vec<Value>> {
     }
 }
 
+#[derive(Clone)]
+struct ChatTitle {
+    title: String,
+    /// The name the user gave the chat with `/rename`, when there is one.
+    custom: Option<String>,
+}
+
 /// The user's own name wins over the CLI's generated one, which wins over the first message.
-fn session_title(records: &[Value]) -> Option<String> {
+fn chat_title(records: &[Value]) -> Option<ChatTitle> {
     let last_string = |kind: &str, key: &str| {
         records
             .iter()
@@ -356,19 +364,22 @@ fn session_title(records: &[Value]) -> Option<String> {
     };
     let has_message = first_message();
     has_message.as_ref()?;
-    last_string("custom-title", "customTitle")
+    let custom = last_string("custom-title", "customTitle");
+    let title = custom
+        .clone()
         .or_else(|| last_string("ai-title", "aiTitle"))
         .or_else(|| last_string("summary", "summary"))
-        .or(has_message)
+        .or(has_message)?;
+    Some(ChatTitle { title, custom })
 }
 
 const MAX_LISTED_SESSIONS: usize = 500;
 
 #[derive(Default)]
-pub(crate) struct TitleCache(Mutex<HashMap<PathBuf, (SystemTime, u64, Option<String>)>>);
+pub(crate) struct TitleCache(Mutex<HashMap<PathBuf, (SystemTime, u64, Option<ChatTitle>)>>);
 
 impl TitleCache {
-    fn title(&self, path: &Path, modified: SystemTime, length: u64) -> Option<String> {
+    fn title(&self, path: &Path, modified: SystemTime, length: u64) -> Option<ChatTitle> {
         let cached = self
             .0
             .lock()
@@ -383,7 +394,7 @@ impl TitleCache {
         }
         let title = title_records(path)
             .ok()
-            .and_then(|records| session_title(&records));
+            .and_then(|records| chat_title(&records));
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -440,8 +451,10 @@ pub(crate) fn list_sessions(
     files
         .into_iter()
         .filter_map(|file| {
+            let ChatTitle { title, custom } = titles.title(&file.path, file.modified, file.length)?;
             Some(ExternalSession {
-                title: titles.title(&file.path, file.modified, file.length)?,
+                title,
+                custom_title: custom,
                 updated_at: file.updated_at,
                 id: file.id,
             })

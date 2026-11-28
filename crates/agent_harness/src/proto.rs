@@ -159,6 +159,9 @@ pub struct RunRequest {
 pub struct ExternalSession {
     pub id: String,
     pub title: String,
+    /// The name the user gave the chat in the agent's own app, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     /// Unix seconds.
     pub updated_at: i64,
 }
