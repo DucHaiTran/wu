@@ -2,8 +2,16 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
-## Unreleased
+## 1.5.1 - 2026-11-28
 
+- Lay out the Git panel like VS Code's Source Control: staging groups, hover buttons, the commit box on top and a full-width Commit button.
+- Add quick buttons to open the Git Graph from the Git panel, each repository and the status bar.
+- Run Claude Code chats on the remote machine in SSH projects, and list the chats saved there.
+- Keep Claude Code chats as one session with the CLI and VS Code, and warn when a chat is open elsewhere.
+- List Claude Code chats started outside Wu in the agent panel, and follow renames made there.
+- Keep Wu's Claude Code chats resumable from the terminal with `/resume`.
+- Name builds apart in the taskbar and window title.
+- Update from the DucHaiTran/wu releases.
 - Add support for opening projects in Dev Containers.
 - Replace aws-lc with ring for https.
 - Fix Chinese and other input methods stopping on Linux X11.
