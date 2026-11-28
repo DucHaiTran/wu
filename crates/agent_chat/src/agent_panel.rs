@@ -1313,6 +1313,7 @@ impl AgentPanel {
             .flat_map(|group| group.rows.iter().map(|row| row.id.clone()))
             .collect();
         let own = store.agent_session_ids();
+        let continued = store.continued_session_ids();
         let external: Vec<&ExternalChat> = self
             .external_chats
             .iter()
@@ -1335,7 +1336,10 @@ impl AgentPanel {
             let rows: Vec<ExternalRowModel> = matching
                 .iter()
                 .take(shown)
-                .map(|chat| ExternalRowModel::new((*chat).clone(), now))
+                .map(|chat| {
+                    let is_continued = continued.contains(chat.session.id.as_str());
+                    ExternalRowModel::new((*chat).clone(), is_continued, now)
+                })
                 .collect();
             row_ids.extend(rows.iter().map(|row| row.id.clone()));
             ExternalGroupModel {
@@ -1522,7 +1526,11 @@ impl AgentPanel {
             .text_color(text.opacity(0.8))
             .hover(move |style| style.bg(hover).text_color(text))
             .cursor_pointer()
-            .tooltip(Tooltip::text(t!("Continue this chat in Wu")))
+            .tooltip(Tooltip::text(if row.continued {
+                t!("Already continued in Wu; this makes another copy")
+            } else {
+                t!("Continue this chat in Wu")
+            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.continue_external_chat(chat.clone(), window, cx)
             }))
@@ -1622,6 +1630,8 @@ struct ExternalGroupModel {
 
 struct ExternalRowModel {
     chat: ExternalChat,
+    /// Wu already continued this chat in a copy, which is listed with Wu's own chats.
+    continued: bool,
     id: SharedString,
     title: SharedString,
     row_id: SharedString,
@@ -1631,7 +1641,7 @@ struct ExternalRowModel {
 }
 
 impl ExternalRowModel {
-    fn new(chat: ExternalChat, now: i64) -> Self {
+    fn new(chat: ExternalChat, continued: bool, now: i64) -> Self {
         let id = format!("external:{}", chat.session.id);
         Self {
             title: crate::session::display_title(&chat.session.title),
@@ -1641,6 +1651,7 @@ impl ExternalRowModel {
             time_ago: format_time_ago(chat.session.updated_at, now).into(),
             id: id.into(),
             chat,
+            continued,
         }
     }
 }

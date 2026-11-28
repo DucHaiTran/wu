@@ -4162,17 +4162,20 @@ impl AgentStore {
         })
     }
 
-    /// The agent's own ids for chats Wu runs or has continued.
+    /// The agent's own ids for chats Wu runs. Chats Wu only continued stay listed: like the CLI's
+    /// `/resume`, the original and Wu's copy are both shown.
     pub fn agent_session_ids(&self) -> HashSet<&str> {
         self.sessions
             .iter()
-            .flat_map(|metadata| {
-                [
-                    metadata.native_session_id.as_deref(),
-                    metadata.imported_from.as_deref(),
-                ]
-            })
-            .flatten()
+            .filter_map(|metadata| metadata.native_session_id.as_deref())
+            .collect()
+    }
+
+    /// The agent's own ids for saved chats that Wu has continued in a copy of its own.
+    pub fn continued_session_ids(&self) -> HashSet<&str> {
+        self.sessions
+            .iter()
+            .filter_map(|metadata| metadata.imported_from.as_deref())
             .collect()
     }
 
@@ -6639,7 +6642,7 @@ done
     }
 
     #[gpui::test]
-    async fn continued_saved_chats_stay_out_of_the_chats_to_continue(cx: &mut TestAppContext) {
+    async fn continued_saved_chats_stay_listed_next_to_wus_copy(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = new_store(directory.path(), cx);
         let session = store.update(cx, |store, cx| {
@@ -6659,9 +6662,10 @@ done
         });
         cx.run_until_parked();
         store.read_with(cx, |store, _| {
-            let ids = store.agent_session_ids();
-            assert!(ids.contains("from-terminal"), "the original chat");
-            assert!(ids.contains("forked-in-wu"), "Wu's own copy");
+            let own = store.agent_session_ids();
+            assert!(own.contains("forked-in-wu"), "Wu's own copy isn't listed twice");
+            assert!(!own.contains("from-terminal"), "the original stays listed");
+            assert!(store.continued_session_ids().contains("from-terminal"));
         });
 
         let metadata = session.read_with(cx, |session, _| session.metadata().clone());

@@ -7,6 +7,7 @@
   "Agent running": "智能体运行中",
   "All done": "全部完成",
   "Allow": "允许",
+  "Already continued in Wu; this makes another copy": "已在 Wu 中继续过；再次打开会生成另一个副本",
   "An agent is still working.": "有 1 个智能体仍在工作。",
   "An agent is working": "智能体正在工作",
   "Ask the agent. @ for files, / for commands": "向智能体提问。@ 引用文件，/ 使用命令",
