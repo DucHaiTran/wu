@@ -366,7 +366,7 @@ pub fn get_zed_cli_path() -> Result<PathBuf> {
         .parent()
         .context("Failed to determine parent directory of zed executable path.")?;
 
-    let possible_locations: &[&str] = if cfg!(target_os = "macos") {
+    let standard_locations: &[&str] = if cfg!(target_os = "macos") {
         // On macOS, the zed executable and zed-cli are inside the app bundle,
         // so here ./cli is for both installed and development builds.
         &["./cli"]
@@ -379,6 +379,21 @@ pub fn get_zed_cli_path() -> Result<PathBuf> {
     } else {
         anyhow::bail!("unsupported platform for determining zed-cli path");
     };
+    let mut possible_locations = standard_locations
+        .iter()
+        .map(|location| location.to_string())
+        .collect::<Vec<_>>();
+    // Kept copies of earlier builds are renamed in pairs, such as `Wu-Fast-R-1.5.2.exe` with
+    // `Cli-Fast-R-1.5.2.exe` next to it.
+    if cfg!(target_os = "windows")
+        && let Some(renamed_cli) = zed_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("Wu-"))
+            .map(|rest| format!("Cli-{rest}"))
+    {
+        possible_locations.push(renamed_cli);
+    }
 
     possible_locations
         .iter()

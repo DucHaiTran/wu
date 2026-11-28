@@ -197,7 +197,8 @@ function ArchiveInstaller {
     }
     New-Item -Path $archiveDir -ItemType Directory -Force | Out-Null
 
-    $baseName = $SetupName -replace "-$Architecture$", "-$env:RELEASE_VERSION-$Architecture"
+    $channelName = if ($channel -eq "stable") { "Stable" } else { "Dev" }
+    $baseName = "Wu-$channelName-$env:RELEASE_VERSION"
     $archivePath = Join-Path $archiveDir "$baseName.exe"
     if (Test-Path $archivePath) {
         $archivePath = Join-Path $archiveDir "$baseName-$(Get-Date -Format 'yyyyMMdd-HHmm').exe"
