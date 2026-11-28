@@ -454,6 +454,10 @@ fn git_panel_context_menu(
             .context(focus_handle.clone())
             .action(t!("Refresh"), Refresh.boxed_clone())
             .separator()
+            .action(t!("Pull"), git::Pull.boxed_clone())
+            .action(t!("Push"), git::Push.boxed_clone())
+            .action(t!("Fetch"), git::Fetch.boxed_clone())
+            .separator()
             .action_disabled_when(
                 !has_unstaged_changes,
                 t!("Stage All"),
@@ -938,11 +942,11 @@ impl GitHeaderEntry {
     }
     pub fn title(&self) -> SharedString {
         match self.header {
-            Section::Conflict => t!("Conflicts"),
+            Section::Conflict => t!("Merge Changes"),
             Section::Tracked => t!("Tracked"),
             Section::New => t!("Untracked"),
-            Section::Staged => t!("Staged"),
-            Section::Unstaged => t!("Unstaged"),
+            Section::Staged => t!("Staged Changes"),
+            Section::Unstaged => t!("Changes"),
         }
     }
 }
@@ -1447,6 +1451,8 @@ pub struct GitPanel {
     add_coauthors: bool,
     entries: Vec<GitListEntry>,
     collapsed_sections: HashSet<Section>,
+    /// Files in each section, shown next to its title like VS Code's counts.
+    section_counts: HashMap<Section, usize>,
     repositories_collapsed: bool,
     view_mode: GitPanelViewMode,
     tree_expanded_dirs: HashMap<TreeKey, bool>,
@@ -1756,6 +1762,7 @@ impl GitPanel {
                 add_coauthors: true,
                 entries: Vec::new(),
                 collapsed_sections: HashSet::default(),
+                section_counts: HashMap::default(),
                 repositories_collapsed: false,
                 view_mode: GitPanelViewMode::from_settings(cx),
                 tree_expanded_dirs: HashMap::default(),
@@ -2771,6 +2778,10 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_selected_solo_diff(false, window, cx);
+    }
+
+    fn open_selected_solo_diff(&mut self, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
         maybe!({
             let entry = self
                 .entries
@@ -2779,7 +2790,14 @@ impl GitPanel {
                 .clone();
             let repository = self.active_repository.clone()?;
 
-            SoloDiffView::open_or_focus(entry, repository, self.workspace.clone(), window, cx)
+            SoloDiffView::open_or_focus(
+                entry,
+                repository,
+                self.workspace.clone(),
+                preview,
+                window,
+                cx,
+            )
                 .detach_and_notify_err(self.workspace.clone(), window, cx);
 
             Some(())
@@ -2852,6 +2870,13 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Like VS Code: a click previews the file's diff, and a double click keeps that tab.
+        if GitPanelSettings::get_global(cx).entry_primary_click_action
+            == GitPanelClickBehavior::FileDiff
+        {
+            self.open_selected_solo_diff(!secondary, window, cx);
+            return;
+        }
         match Self::entry_click_action(secondary, cx) {
             GitPanelClickBehavior::ProjectDiff => {
                 self.open_diff(&Default::default(), window, cx);
@@ -5686,15 +5711,18 @@ impl GitPanel {
             ]
         };
 
-        // Keep Staged/Unstaged headers pinned even when empty (as long as there's
-        // anything to show at all) so the layout stays stable while staging.
+        self.section_counts = section_entries
+            .iter()
+            .map(|(section, entries)| (*section, entries.len()))
+            .collect();
+
+        // Like VS Code, "Changes" stays even when everything is staged, while "Staged Changes"
+        // only shows once something is staged.
         let has_any_section_entries = section_entries
             .iter()
             .any(|(_, entries)| !entries.is_empty());
         let show_when_empty = |section: Section| {
-            group_by_staging_state
-                && has_any_section_entries
-                && matches!(section, Section::Staged | Section::Unstaged)
+            group_by_staging_state && has_any_section_entries && section == Section::Unstaged
         };
 
         match &mut self.view_mode {
@@ -6472,10 +6500,13 @@ impl GitPanel {
         let menu_open = self.changes_actions_menu_handle.is_deployed();
 
         PopoverMenu::new(id.into())
-            .trigger(crate::render_split_button_chevron_trigger(
-                "changes-actions-split-button-right",
-                menu_open,
-            ))
+            .trigger(
+                IconButton::new("changes-actions-menu-trigger", IconName::Ellipsis)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .toggle_state(menu_open)
+                    .tooltip(Tooltip::text(t!("More Actions"))),
+            )
             .with_handle(self.changes_actions_menu_handle.clone())
             .menu(move |window, cx| {
                 Some(git_panel_context_menu(
@@ -6497,49 +6528,6 @@ impl GitPanel {
                 x: px(0.),
                 y: px(2.),
             })
-    }
-
-    fn render_git_changes_actions_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (text, action, stage, tooltip) = if self.primary_changes_action_stages() {
-            (
-                t!("Stage All"),
-                StageAll.boxed_clone(),
-                true,
-                "git add --all",
-            )
-        } else {
-            (
-                t!("Unstage All"),
-                UnstageAll.boxed_clone(),
-                false,
-                "git reset",
-            )
-        };
-
-        SplitButton::new(
-            ButtonLike::new_rounded_left("git-changes-actions-split-button-left")
-                .layer(ElevationIndex::ModalSurface)
-                .size(ButtonSize::Compact)
-                .child(Label::new(text).size(LabelSize::Small).mr_0p5())
-                .tooltip(Tooltip::for_action_title_in(
-                    tooltip,
-                    action.as_ref(),
-                    &self.focus_handle,
-                ))
-                .disabled(self.entry_count == 0)
-                .on_click({
-                    let git_panel = cx.weak_entity();
-                    move |_, _, cx| {
-                        git_panel
-                            .update(cx, |git_panel, cx| {
-                                git_panel.change_all_files_stage(stage, cx);
-                            })
-                            .ok();
-                    }
-                }),
-            self.render_git_changes_actions_menu("git-changes-actions-split-button-menu", cx)
-                .into_any_element(),
-        )
     }
 
     fn render_changes_header(
@@ -6607,6 +6595,27 @@ impl GitPanel {
                     h_flex()
                         .gap_1()
                         .child(
+                            IconButton::new("changes-header-commit", IconName::Check)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .disabled(!self.configure_commit_button(cx).0)
+                                .tooltip(Tooltip::for_action_title_in(
+                                    t!("Commit"),
+                                    &git::Commit,
+                                    &self.focus_handle,
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_commit(&git::Commit, window, cx)
+                                })),
+                        )
+                        .child(
+                            IconButton::new("changes-header-refresh", IconName::RotateCw)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .tooltip(Tooltip::text(t!("Refresh")))
+                                .on_click(|_, _, cx| cx.dispatch_action(&git::Refresh)),
+                        )
+                        .child(
                             IconButton::new("changes-header-git-graph", IconName::GitGraph)
                                 .icon_size(IconSize::Small)
                                 .icon_color(Color::Muted)
@@ -6620,7 +6629,7 @@ impl GitPanel {
                                 }),
                         )
                         .child(self.render_view_options_menu("view_options_menu"))
-                        .child(self.render_git_changes_actions_button(cx)),
+                        .child(self.render_git_changes_actions_menu("changes-actions-menu", cx)),
                 ),
         )
     }
@@ -6908,6 +6917,8 @@ impl GitPanel {
             });
 
         let footer = v_flex()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
             .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
             .child(PanelRepoFooter::new(
                 display_name,
@@ -6984,17 +6995,10 @@ impl GitPanel {
                             .when(editor_is_long, |el| {
                                 el.border_color(cx.theme().colors().border_variant)
                             })
-                            .justify_between()
-                            .child(
-                                self.render_generate_commit_message_button(cx)
-                                    .unwrap_or_else(|| div().into_any_element()),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .children(enable_coauthors)
-                                    .child(self.render_commit_button(cx)),
-                            ),
+                            .gap_1()
+                            .children(self.render_generate_commit_message_button(cx))
+                            .children(enable_coauthors)
+                            .child(self.render_commit_button(cx)),
                     ),
             );
 
@@ -7010,69 +7014,91 @@ impl GitPanel {
         let signoff = options.signoff;
         let no_verify = options.no_verify;
 
-        let label_color = if self.pending_commit.is_some() {
-            Color::Disabled
-        } else {
-            Color::Default
-        };
+        let enabled = can_commit && !self.modal_open && self.pending_commit.is_none();
+        // A solid accent button that spans the panel, like VS Code's primary Commit button.
+        let accent = cx.theme().status().info;
+        let on_accent = Color::Custom(gpui::white());
 
         h_flex()
             .id("commit-wrapper")
+            .flex_1()
+            .min_w_0()
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.show_placeholders =
                     *hovered && !this.has_staged_changes() && !this.has_unstaged_conflicts();
                 cx.notify()
             }))
-            .child(SplitButton::new(
-                ButtonLike::new_rounded_left(format!("split-button-left-{}", title))
-                    .layer(ElevationIndex::ModalSurface)
-                    .size(ButtonSize::Compact)
-                    .disabled(!can_commit || self.modal_open)
+            .child(
+                h_flex()
+                    .w_full()
+                    .rounded_sm()
+                    .bg(accent)
+                    .when(!enabled, |this| this.opacity(0.5))
+                    .when(enabled, |this| this.hover(move |style| style.bg(accent.opacity(0.85))))
                     .child(
-                        Label::new(title.clone())
-                            .size(LabelSize::Small)
-                            .color(label_color)
-                            .mr_0p5(),
-                    )
-                    .on_click({
-                        let git_panel = cx.weak_entity();
-                        move |_, window, cx| {
-                            git_panel
-                                .update(cx, |git_panel, cx| {
-                                    let options = git_panel.commit_options();
-                                    git_panel.commit_changes(options, window, cx);
-                                })
-                                .ok();
-                        }
-                    })
-                    .tooltip({
-                        let handle = commit_tooltip_focus_handle.clone();
-                        move |_window, cx| {
-                            if can_commit {
-                                Tooltip::with_meta_in(
-                                    tooltip.clone(),
-                                    Some(&git::Commit),
-                                    format!(
-                                        "git commit{}{}{}",
-                                        if amend { " --amend" } else { "" },
-                                        if signoff { " --signoff" } else { "" },
-                                        if no_verify { " --no-verify" } else { "" }
-                                    ),
-                                    &handle.clone(),
-                                    cx,
+                        div().flex_1().min_w_0().child(
+                            ButtonLike::new_rounded_left(format!("split-button-left-{}", title))
+                                .style(ButtonStyle::Transparent)
+                                .size(ButtonSize::Medium)
+                                .full_width()
+                                .disabled(!enabled)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_center()
+                                        .gap_1()
+                                        .child(
+                                            Icon::new(IconName::Check)
+                                                .size(IconSize::Small)
+                                                .color(on_accent),
+                                        )
+                                        .child(Label::new(title.clone()).color(on_accent)),
                                 )
-                            } else {
-                                Tooltip::simple(tooltip.clone(), cx)
-                            }
-                        }
-                    }),
-                self.render_git_commit_menu(
-                    ElementId::Name(format!("split-button-right-{}", title).into()),
-                    Some(commit_tooltip_focus_handle),
-                    cx,
-                )
-                .into_any_element(),
-            ))
+                                .on_click({
+                                    let git_panel = cx.weak_entity();
+                                    move |_, window, cx| {
+                                        git_panel
+                                            .update(cx, |git_panel, cx| {
+                                                let options = git_panel.commit_options();
+                                                git_panel.commit_changes(options, window, cx);
+                                            })
+                                            .ok();
+                                    }
+                                })
+                                .tooltip({
+                                    let handle = commit_tooltip_focus_handle.clone();
+                                    move |_window, cx| {
+                                        if can_commit {
+                                            Tooltip::with_meta_in(
+                                                tooltip.clone(),
+                                                Some(&git::Commit),
+                                                format!(
+                                                    "git commit{}{}{}",
+                                                    if amend { " --amend" } else { "" },
+                                                    if signoff { " --signoff" } else { "" },
+                                                    if no_verify { " --no-verify" } else { "" }
+                                                ),
+                                                &handle.clone(),
+                                                cx,
+                                            )
+                                        } else {
+                                            Tooltip::simple(tooltip.clone(), cx)
+                                        }
+                                    }
+                                }),
+                        ),
+                    )
+                    .child(div().w_px().h_4().bg(gpui::white().opacity(0.3)))
+                    .child(
+                        div().text_color(gpui::white()).child(
+                            self.render_git_commit_menu(
+                                ElementId::Name(format!("split-button-right-{}", title).into()),
+                                Some(commit_tooltip_focus_handle),
+                                cx,
+                            ),
+                        ),
+                    ),
+            )
     }
 
     fn render_pending_amend(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7081,7 +7107,7 @@ impl GitPanel {
             .px_2()
             .gap_1p5()
             .justify_between()
-            .border_t_1()
+            .border_b_1()
             .border_color(cx.theme().colors().border.opacity(0.8))
             .child(
                 div()
@@ -7118,7 +7144,7 @@ impl GitPanel {
                 .p_1p5()
                 .gap_1p5()
                 .justify_between()
-                .border_t_1()
+                .border_b_1()
                 .border_color(cx.theme().colors().border.opacity(0.8))
                 .child(
                     div()
@@ -8972,7 +8998,7 @@ impl GitPanel {
                                             ));
                                         }
                                         Some(GitListEntry::EmptySection(section)) => {
-                                            items.push(this.render_empty_section(*section));
+                                            items.push(this.render_empty_section(*section, cx));
                                         }
                                         None => {}
                                     }
@@ -9035,13 +9061,10 @@ impl GitPanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         let id: ElementId = ElementId::Name(format!("header_{}", ix).into());
-        let checkbox_id: ElementId = ElementId::Name(format!("header_{}_checkbox", ix).into());
         let group_name: SharedString = format!("header_{}", ix).into();
         let section = header.header;
         let weak = cx.weak_entity();
-        let checkbox_weak = weak.clone();
         let stage_intent = StageIntent::for_section(section);
-        let toggle_state = stage_intent.checkbox_state(|| self.header_state(header.header));
         let is_collapsed = self.collapsed_sections.contains(&section);
 
         let all_conflicts_resolved = section == Section::Conflict
@@ -9058,7 +9081,7 @@ impl GitPanel {
 
         h_flex()
             .id(id)
-            .group(group_name)
+            .group(group_name.clone())
             .h(self.list_item_height())
             .w_full()
             .pl_2p5()
@@ -9078,13 +9101,13 @@ impl GitPanel {
                         } else {
                             IconName::ChevronDown
                         })
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted),
+                        .size(IconSize::Small)
+                        .color(Color::Default),
                     )
                     .child(
                         Label::new(header.title())
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
+                            .color(Color::Default)
+                            .weight(gpui::FontWeight::MEDIUM),
                     ),
             )
             .child(
@@ -9108,46 +9131,31 @@ impl GitPanel {
                     .child(if section_is_empty {
                         gpui::Empty.into_any_element()
                     } else {
-                        let checkbox = Checkbox::new(checkbox_id, toggle_state)
-                            .disabled(!has_write_access || all_conflicts_resolved)
-                            .fill()
-                            .elevation(ElevationIndex::Surface)
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                if !has_write_access || all_conflicts_resolved {
-                                    return;
-                                }
-
-                                checkbox_weak
-                                    .update(cx, |this, cx| {
-                                        this.toggle_staged_for_entry(
-                                            &GitListEntry::Header(GitHeaderEntry {
-                                                header: section,
-                                            }),
-                                            stage_intent,
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                            });
-                        let tooltip_label = if all_conflicts_resolved {
-                            Some(t!("All conflicts marked as resolved"))
-                        } else {
-                            match stage_intent {
-                                StageIntent::Stage => Some(t!("Stage All")),
-                                StageIntent::Unstage => Some(t!("Unstage All")),
-                                StageIntent::Toggle => None,
-                            }
-                        };
-                        if let Some(label) = tooltip_label {
-                            checkbox
-                                .tooltip(move |_window, cx| Tooltip::simple(label.clone(), cx))
-                                .into_any_element()
-                        } else {
-                            checkbox.into_any_element()
-                        }
-                    }),
+                        self.render_section_actions(
+                            ix,
+                            section,
+                            stage_intent,
+                            all_conflicts_resolved,
+                            has_write_access,
+                            group_name.clone(),
+                            cx,
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w_4()
+                            .px_1p5()
+                            .rounded_full()
+                            .bg(cx.theme().colors().element_selected)
+                            .flex()
+                            .justify_center()
+                            .child(
+                                Label::new(self.section_entry_count(ix).to_string())
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Default),
+                            ),
+                    ),
             )
             .on_click(move |_, window, cx| {
                 weak.update(cx, |this, cx| {
@@ -9158,7 +9166,16 @@ impl GitPanel {
             .into_any_element()
     }
 
-    fn render_empty_section(&self, section: Section) -> AnyElement {
+    /// Like VS Code, files sit one step in from their section's title, lined up with its text.
+    fn section_child_indent(&self, cx: &App) -> Rems {
+        if GitPanelSettings::get_global(cx).group_by == GitPanelGroupBy::None {
+            rems(0.625)
+        } else {
+            rems(1.75)
+        }
+    }
+
+    fn render_empty_section(&self, section: Section, cx: &App) -> AnyElement {
         let message = match section {
             Section::Staged => t!("No staged changes yet"),
             Section::Unstaged => t!("No unstaged changes"),
@@ -9167,7 +9184,7 @@ impl GitPanel {
         h_flex()
             .h(self.list_item_height())
             .w_full()
-            .pl_2p5()
+            .pl(self.section_child_indent(cx))
             .pr_1()
             .opacity(0.8)
             .child(
@@ -9352,6 +9369,241 @@ impl GitPanel {
         cx.notify();
     }
 
+    fn section_entry_count(&self, header_ix: usize) -> usize {
+        match self.entries.get(header_ix) {
+            Some(GitListEntry::Header(header)) => {
+                self.section_counts.get(&header.header).copied().unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// The files under a section, read from the repository so collapsed sections count too.
+    fn section_status_entries(&self, section: Section, cx: &App) -> Vec<GitStatusEntry> {
+        let Some(repo) = self.active_repository.as_ref() else {
+            return Vec::new();
+        };
+        let repo = repo.read(cx);
+        let header = GitHeaderEntry { header: section };
+        repo.cached_status()
+            .map(|status_entry| GitStatusEntry {
+                repo_path: status_entry.repo_path.clone(),
+                status: status_entry.status,
+                staging: status_entry.status.staging(),
+                diff_stat: status_entry.diff_stat,
+            })
+            .filter(|entry| header.contains(entry, repo))
+            .collect()
+    }
+
+    /// Stage, unstage and discard buttons on a section title that show on hover, like VS Code's.
+    fn render_section_actions(
+        &self,
+        header_ix: usize,
+        section: Section,
+        stage_intent: StageIntent,
+        all_conflicts_resolved: bool,
+        has_write_access: bool,
+        header_group: SharedString,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if !has_write_access {
+            return gpui::Empty.into_any_element();
+        }
+        let stages = stage_intent.resolve_with(|| match self.header_state(section) {
+            ToggleState::Selected => StageStatus::Staged,
+            ToggleState::Indeterminate => StageStatus::PartiallyStaged,
+            ToggleState::Unselected => StageStatus::Unstaged,
+        });
+        let header_entry = GitListEntry::Header(GitHeaderEntry { header: section });
+        let can_discard = matches!(section, Section::Unstaged | Section::Tracked | Section::New);
+        let (stage_icon, stage_label) = match (section, stages) {
+            (Section::Conflict, _) => (IconName::Plus, t!("Mark All as Resolved")),
+            (_, true) => (IconName::Plus, t!("Stage All Changes")),
+            (_, false) => (IconName::Dash, t!("Unstage All Changes")),
+        };
+        h_flex()
+            .gap_px()
+            .when(can_discard, |this| {
+                this.child(
+                    IconButton::new(("discard-section", header_ix), IconName::Undo)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .visible_on_hover(header_group.clone())
+                        .tooltip(Tooltip::text(t!("Discard All Changes")))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let entries = this.section_status_entries(section, cx);
+                            this.revert_entries(entries, false, window, cx);
+                        })),
+                )
+            })
+            .when(!all_conflicts_resolved, |this| {
+                this.child(
+                    IconButton::new(("stage-section", header_ix), stage_icon)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .visible_on_hover(header_group)
+                        .tooltip(Tooltip::text(stage_label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_staged_for_entry(&header_entry, stage_intent, window, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The letter VS Code shows at the end of a row, for the side of the change its section shows:
+    /// the index under "Staged Changes" and the working tree under "Changes".
+    fn render_status_letter(
+        &self,
+        status: FileStatus,
+        stage_intent: StageIntent,
+        stage_status: StageStatus,
+    ) -> AnyElement {
+        let code = match status {
+            FileStatus::Untracked => None,
+            FileStatus::Ignored => None,
+            FileStatus::Unmerged(_) => {
+                return Label::new("!")
+                    .size(LabelSize::Small)
+                    .color(Color::VersionControlConflict)
+                    .into_any_element();
+            }
+            FileStatus::Tracked(tracked) => {
+                let shows_index = match stage_intent {
+                    StageIntent::Unstage => true,
+                    StageIntent::Stage => false,
+                    StageIntent::Toggle => {
+                        stage_status == StageStatus::Staged
+                            || tracked.worktree_status == StatusCode::Unmodified
+                    }
+                };
+                Some(if shows_index {
+                    tracked.index_status
+                } else {
+                    tracked.worktree_status
+                })
+            }
+        };
+        let (letter, color) = match code {
+            None => ("U", Color::VersionControlAdded),
+            Some(StatusCode::Added) => ("A", Color::VersionControlAdded),
+            Some(StatusCode::Deleted) => ("D", Color::VersionControlDeleted),
+            Some(StatusCode::Renamed) => ("R", Color::VersionControlModified),
+            Some(StatusCode::Copied) => ("C", Color::VersionControlModified),
+            Some(StatusCode::TypeChanged) => ("T", Color::VersionControlModified),
+            Some(StatusCode::Modified) | Some(StatusCode::Unmodified) => {
+                ("M", Color::VersionControlModified)
+            }
+        };
+        div()
+            .w_3()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .child(Label::new(letter).size(LabelSize::Small).color(color))
+            .into_any_element()
+    }
+
+    /// Open, discard and stage or unstage buttons that show on hover, like VS Code's.
+    fn render_entry_actions(
+        &self,
+        ix: usize,
+        entry: &GitStatusEntry,
+        depth: usize,
+        stage_intent: StageIntent,
+        stage_status: StageStatus,
+        resolved_conflict: bool,
+        has_write_access: bool,
+        row_group: SharedString,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let in_conflicts = self.section_for_entry_index(ix) == Some(Section::Conflict);
+        let stages = stage_intent.resolve_with(|| stage_status);
+        let can_discard = has_write_access && stage_intent != StageIntent::Unstage && !in_conflicts;
+        let list_entry = if GitPanelSettings::get_global(cx).tree_view {
+            GitListEntry::TreeStatus(GitTreeStatusEntry {
+                entry: entry.clone(),
+                depth,
+            })
+        } else {
+            GitListEntry::Status(entry.clone())
+        };
+        let open_path = entry.repo_path.clone();
+        let restore_title = if entry.status.is_created() {
+            t!("Trash File")
+        } else {
+            t!("Discard Changes")
+        };
+
+        h_flex()
+            .flex_none()
+            .gap_px()
+            .child(
+                IconButton::new(("open-file", ix), IconName::File)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .visible_on_hover(row_group.clone())
+                    .tooltip(Tooltip::text(t!("Open File")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_repo_path(&open_path, window, cx);
+                    })),
+            )
+            .when(can_discard, |this| {
+                this.child(
+                    IconButton::new(("discard", ix), IconName::Undo)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .visible_on_hover(row_group.clone())
+                        .tooltip(Tooltip::text(restore_title))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.clear_marks_and_select(ix, cx);
+                            this.revert_selected(&git::RestoreFile::default(), window, cx);
+                        })),
+                )
+            })
+            .when(has_write_access && !resolved_conflict, |this| {
+                let (icon, label) = if stages {
+                    (IconName::Plus, t!("Stage Changes"))
+                } else {
+                    (IconName::Dash, t!("Unstage Changes"))
+                };
+                this.child(
+                    IconButton::new(("stage", ix), icon)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .visible_on_hover(row_group)
+                        .tooltip(move |_window, cx| Tooltip::for_action(label.clone(), &ToggleStaged, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_staged_for_entry(&list_entry, stage_intent, window, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn open_repo_path(&mut self, repo_path: &RepoPath, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_path) = self
+            .active_repository
+            .as_ref()
+            .and_then(|repo| repo.read(cx).repo_path_to_project_path(repo_path, cx))
+        else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path(project_path, None, true, window, cx)
+                    .detach_and_log_err(cx);
+            })
+            .log_err();
+    }
+
     fn render_status_entry(
         &self,
         ix: usize,
@@ -9407,25 +9659,11 @@ impl GitPanel {
         };
 
         let id: ElementId = ElementId::Name(format!("entry_{}_{}", display_name, ix).into());
-        let checkbox_wrapper_id: ElementId =
-            ElementId::Name(format!("entry_{}_{}_checkbox_wrapper", display_name, ix).into());
-        let checkbox_id: ElementId =
-            ElementId::Name(format!("entry_{}_{}_checkbox", display_name, ix).into());
+        let row_group: SharedString = format!("entry_{}_{}_row", display_name, ix).into();
 
         let stage_status = GitPanel::stage_status_for_entry(entry, &repo);
         let stage_intent = self.stage_intent_for_entry_index(ix);
         let resolved_conflict = self.is_resolved_conflict(ix, cx);
-        let toggle_state = stage_intent.checkbox_state(|| {
-            if self.show_placeholders && !self.has_staged_changes() && !entry.status.is_created() {
-                ToggleState::Selected
-            } else {
-                match stage_status {
-                    StageStatus::Staged => ToggleState::Selected,
-                    StageStatus::Unstaged => ToggleState::Unselected,
-                    StageStatus::PartiallyStaged => ToggleState::Indeterminate,
-                }
-            }
-        });
 
         let handle = cx.weak_entity();
 
@@ -9511,9 +9749,10 @@ impl GitPanel {
 
         h_flex()
             .id(id)
+            .group(row_group.clone())
             .h(self.list_item_height())
             .w_full()
-            .pl_2p5()
+            .pl(self.section_child_indent(cx))
             .pr_1()
             .gap_1p5()
             .border_1()
@@ -9535,63 +9774,18 @@ impl GitPanel {
                     ))
                 })
             })
-            .child(
-                div()
-                    .id(checkbox_wrapper_id)
-                    .flex_none()
-                    .occlude()
-                    .cursor_pointer()
-                    .child(
-                        Checkbox::new(checkbox_id, toggle_state)
-                            .fill()
-                            .elevation(ElevationIndex::Surface)
-                            .disabled(!has_write_access || resolved_conflict)
-                            .on_click_ext({
-                                let entry = entry.clone();
-                                let this = cx.weak_entity();
-                                move |_, click, window, cx| {
-                                    this.update(cx, |this, cx| {
-                                        if !has_write_access || resolved_conflict {
-                                            return;
-                                        }
-                                        if click.modifiers().shift {
-                                            this.stage_bulk(
-                                                ix,
-                                                stage_intent != StageIntent::Unstage,
-                                                cx,
-                                            );
-                                        } else {
-                                            let list_entry =
-                                                if GitPanelSettings::get_global(cx).tree_view {
-                                                    GitListEntry::TreeStatus(GitTreeStatusEntry {
-                                                        entry: entry.clone(),
-                                                        depth,
-                                                    })
-                                                } else {
-                                                    GitListEntry::Status(entry.clone())
-                                                };
-                                            this.toggle_staged_for_entry(
-                                                &list_entry,
-                                                stage_intent,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                        cx.stop_propagation();
-                                    })
-                                    .ok();
-                                }
-                            })
-                            .tooltip(move |_window, cx| {
-                                if resolved_conflict {
-                                    Tooltip::simple(t!("Conflict marked as resolved"), cx)
-                                } else {
-                                    let action = stage_intent.label(|| stage_status);
-                                    Tooltip::for_action(action, &ToggleStaged, cx)
-                                }
-                            }),
-                    ),
-            )
+            .child(self.render_entry_actions(
+                ix,
+                entry,
+                depth,
+                stage_intent,
+                stage_status,
+                resolved_conflict,
+                has_write_access,
+                row_group.clone(),
+                cx,
+            ))
+            .child(self.render_status_letter(status, stage_intent, stage_status))
             .on_click({
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.modifiers().shift {
@@ -9640,10 +9834,7 @@ impl GitPanel {
         let label_color = Color::Muted;
 
         let id: ElementId = ElementId::Name(format!("dir_{}_{}", entry.name, ix).into());
-        let checkbox_id: ElementId =
-            ElementId::Name(format!("dir_checkbox_{}_{}", entry.name, ix).into());
-        let checkbox_wrapper_id: ElementId =
-            ElementId::Name(format!("dir_checkbox_wrapper_{}_{}", entry.name, ix).into());
+        let row_group: SharedString = format!("dir_{}_{}_row", entry.name, ix).into();
 
         let selected_bg_alpha = 0.08;
         let marked_bg_alpha = 0.12;
@@ -9698,11 +9889,6 @@ impl GitPanel {
 
         let stage_intent = StageIntent::for_section(entry.key.section);
         let resolved_conflict = self.is_resolved_conflict(ix, cx);
-        let toggle_state = stage_intent.checkbox_state(|| match stage_status {
-            StageStatus::Staged => ToggleState::Selected,
-            StageStatus::Unstaged => ToggleState::Unselected,
-            StageStatus::PartiallyStaged => ToggleState::Indeterminate,
-        });
 
         let name_row = h_flex()
             .min_w_0()
@@ -9736,10 +9922,11 @@ impl GitPanel {
 
         h_flex()
             .id(id)
+            .group(row_group.clone())
             .h(self.list_item_height())
             .min_w_0()
             .w_full()
-            .pl_2p5()
+            .pl(self.section_child_indent(cx))
             .pr_1()
             .gap_1p5()
             .justify_between()
@@ -9752,50 +9939,25 @@ impl GitPanel {
             .hover(|s| s.bg(hover_bg))
             .active(|s| s.bg(active_bg))
             .child(name_row)
-            .child(
-                div()
-                    .id(checkbox_wrapper_id)
-                    .flex_none()
-                    .occlude()
-                    .cursor_pointer()
-                    .child(
-                        Checkbox::new(checkbox_id, toggle_state)
-                            .disabled(!has_write_access || resolved_conflict)
-                            .fill()
-                            .elevation(ElevationIndex::Surface)
-                            .on_click({
-                                let entry = entry.clone();
-                                let this = cx.weak_entity();
-                                move |_, window, cx| {
-                                    this.update(cx, |this, cx| {
-                                        if !has_write_access || resolved_conflict {
-                                            return;
-                                        }
-                                        this.toggle_staged_for_entry(
-                                            &GitListEntry::Directory(entry.clone()),
-                                            stage_intent,
-                                            window,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    })
-                                    .ok();
-                                }
-                            })
-                            .tooltip(move |_window, cx| {
-                                if resolved_conflict {
-                                    Tooltip::simple(t!("Conflicts marked as resolved"), cx)
-                                } else {
-                                    let label = if stage_intent.resolve_with(|| stage_status) {
-                                        t!("Stage Folder")
-                                    } else {
-                                        t!("Unstage Folder")
-                                    };
-                                    Tooltip::simple(label, cx)
-                                }
-                            }),
-                    ),
-            )
+            .when(has_write_access && !resolved_conflict, |this| {
+                let (icon, label) = if stage_intent.resolve_with(|| stage_status) {
+                    (IconName::Plus, t!("Stage Folder"))
+                } else {
+                    (IconName::Dash, t!("Unstage Folder"))
+                };
+                let directory = GitListEntry::Directory(entry.clone());
+                this.child(
+                    IconButton::new(("stage-folder", ix), icon)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted)
+                        .visible_on_hover(row_group.clone())
+                        .tooltip(Tooltip::text(label))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_staged_for_entry(&directory, stage_intent, window, cx);
+                        })),
+                )
+            })
             .on_click({
                 let key = entry.key.clone();
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -10137,11 +10299,20 @@ impl Render for GitPanel {
                         this.child(self.render_tab_bar(cx))
                     })
                     .map(|this| match self.active_tab {
+                        // Laid out like VS Code: the last commit, the toolbar and the commit
+                        // message come before the changes.
                         GitPanelTab::Changes => this
+                            .when(self.amend_pending, |this| {
+                                this.child(self.render_pending_amend(cx))
+                            })
+                            .when(!self.amend_pending, |this| {
+                                this.children(self.render_previous_commit(window, cx))
+                            })
                             .when(!self.commit_editor_expanded, |this| {
                                 this.children(self.render_repositories_section(cx))
                             })
                             .children(self.render_changes_header(window, cx))
+                            .children(self.render_footer(window, cx))
                             .when(!self.commit_editor_expanded, |this| {
                                 this.map(|this| {
                                     if let Some(repo) = self.active_repository.clone()
@@ -10157,13 +10328,6 @@ impl Render for GitPanel {
                                         this.child(self.render_empty_state(cx).into_any_element())
                                     }
                                 })
-                            })
-                            .children(self.render_footer(window, cx))
-                            .when(self.amend_pending, |this| {
-                                this.child(self.render_pending_amend(cx))
-                            })
-                            .when(!self.amend_pending, |this| {
-                                this.children(self.render_previous_commit(window, cx))
                             }),
                         GitPanelTab::History => this.child(self.render_history_tab(window, cx)),
                     })
@@ -10843,6 +11007,14 @@ mod tests {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
+            // These tests were written for grouping by file status, before the VS Code style
+            // staging groups became the default; tests of staging groups opt in themselves.
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().group_by =
+                        Some(GitPanelGroupBy::Status);
+                });
+            });
             theme_settings::init(LoadThemes::JustBase, cx);
             editor::init(cx);
             crate::init(cx);
@@ -12433,10 +12605,6 @@ mod tests {
                         ..
                     }),
                     Header(GitHeaderEntry {
-                        header: Section::Staged
-                    }),
-                    EmptySection(Section::Staged),
-                    Header(GitHeaderEntry {
                         header: Section::Unstaged
                     }),
                     EmptySection(Section::Unstaged),
@@ -12466,10 +12634,6 @@ mod tests {
                         status: FileStatus::Unmerged(..),
                         ..
                     }),
-                    Header(GitHeaderEntry {
-                        header: Section::Staged
-                    }),
-                    EmptySection(Section::Staged),
                     Header(GitHeaderEntry {
                         header: Section::Unstaged
                     }),

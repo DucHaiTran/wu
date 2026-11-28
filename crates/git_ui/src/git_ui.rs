@@ -421,7 +421,7 @@ fn open_file_diff(
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), window, cx)
+        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), false, window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });
 }
@@ -1007,7 +1007,7 @@ mod remote_button {
     use i18n::t;
     use ui::{
         ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
-        PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
+        PopoverMenuHandle, SplitButton, TintColor, Tooltip, prelude::*,
     };
 
     pub fn render_fetch_button(
@@ -1253,10 +1253,15 @@ mod remote_button {
 
         let should_render_counts = left_icon.is_none() && (ahead_count > 0 || behind_count > 0);
         let is_in_progress = in_progress_operation.is_some();
+        // Like VS Code, commits waiting to be pushed or pulled, or a branch waiting to be
+        // published, make the button stand out; a plain Fetch stays quiet.
+        let emphasized =
+            ahead_count > 0 || behind_count > 0 || left_icon == Some(IconName::ExpandUp);
 
         let left = ButtonLike::new_rounded_left(format!("split-button-left-{}", id))
             .layer(ElevationIndex::ModalSurface)
             .size(ButtonSize::Compact)
+            .when(emphasized, |this| this.style(ButtonStyle::Tinted(TintColor::Accent)))
             .disabled(is_in_progress)
             .when(should_render_counts, |this| {
                 this.child(

@@ -51,10 +51,13 @@ pub struct SoloDiffView {
 }
 
 impl SoloDiffView {
+    /// With `preview`, the diff opens in the pane's preview tab, which the next preview replaces,
+    /// like a single click in VS Code; without it, the tab stays, like a double click.
     pub fn open_or_focus(
         entry: GitStatusEntry,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,
+        preview: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
@@ -68,6 +71,9 @@ impl SoloDiffView {
             .find(|item| item.read(cx).matches(&repository, &entry.repo_path, cx));
         if let Some(existing) = existing {
             workspace_entity.update(cx, |workspace, cx| {
+                if !preview && let Some(pane) = workspace.pane_for(&existing) {
+                    pane.update(cx, |pane, _| pane.unpreview_item_if_preview(existing.entity_id()));
+                }
                 workspace.activate_item(&existing, true, true, window, cx);
             });
             existing.focus_handle(cx).focus(window, cx);
@@ -113,7 +119,15 @@ impl SoloDiffView {
                     )
                 });
 
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                let pane = workspace.active_pane().clone();
+                pane.update(cx, |pane, cx| {
+                    let destination_index = if preview {
+                        pane.replace_preview_item_id(view.entity_id(), window, cx)
+                    } else {
+                        None
+                    };
+                    pane.add_item(Box::new(view.clone()), true, true, destination_index, window, cx);
+                });
                 view
             })
         })
