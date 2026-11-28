@@ -2,6 +2,17 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
+## 1.5.2 - 2026-11-28
+
+- Bring Git Graph Enhanced's features to the Git Graph: jump to the current commit, step through a branch's commits and fork points, and run tag, branch, checkout, revert, drop, merge, rebase, reset, push, pull and fetch actions from the context menus.
+- Filter the Git Graph by repository, branch and author, and show stashes and uncommitted changes as rows of their own.
+- Edit a repository's remotes, user name and email, and the Git Graph's display options in Repository Settings.
+- Color the files of a commit in the Git Graph by status and show the lines each one adds and removes.
+- Give the Git Graph tab a colored icon.
+- Ask before uncommitting, cherry-picking, pruning a remote or removing a git setting.
+- Open a file's own diff when clicking it in the Git panel.
+- Keep copies of earlier installer and release-fast builds.
+
 ## 1.5.1 - 2026-11-28
 
 - Lay out the Git panel like VS Code's Source Control: staging groups, hover buttons, the commit box on top and a full-width Commit button.
