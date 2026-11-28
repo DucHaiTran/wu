@@ -1,7 +1,7 @@
 use agent_harness::{
     AcpHarness, AgentEvent, CancellationToken, ClaudeHarness, CodexHarness, DoneStatus,
-    ExternalSession, Harness, HarnessId, Model, OpencodeHarness, PermissionMode, ReasoningLevel,
-    RemoteHost, RunControls, RunRequest, SkillRef, SlashCommand, Steer, SteerMessage, ToolCall,
+    ExternalSession, Harness, HarnessId, Model, OpencodeHarness, OpenElsewhere, PermissionMode,
+    ReasoningLevel, RemoteHost, RunControls, RunRequest, SkillRef, SlashCommand, Steer, SteerMessage, ToolCall,
     TurnSettings,
     UserInputAnswer, UserInputQuestion, usage::PlanUsage,
 };
@@ -212,6 +212,15 @@ impl AgentKind {
             AgentKind::Codex | AgentKind::Opencode | AgentKind::Antigravity => None,
         }
     }
+}
+
+/// How Wu continues a chat that the agent's own app saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinueMode {
+    /// Run the saved chat itself, so it stays one chat wherever it is opened.
+    Continue,
+    /// Run a copy, leaving the saved chat as it was.
+    Copy,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -2489,7 +2498,10 @@ impl AgentSession {
             subagent.transcript.cancel_running_tools();
             subagent.status.get_or_insert(DoneStatus::Completed);
         }
-        self.metadata.fork_context = fork_context(&self.transcript.serialize(cx));
+        // A chat that resumes the agent's own session has that history already.
+        if self.metadata.native_session_id.is_none() {
+            self.metadata.fork_context = fork_context(&self.transcript.serialize(cx));
+        }
         let notice = i18n::format(
             SharedString::new_static(CONTINUED_NOTICE),
             &[("source", &source)],
@@ -4141,14 +4153,18 @@ impl AgentStore {
         Ok(session)
     }
 
-    /// Chats the agent's own app saved for `cwd`, minus the ones Wu runs itself.
+    /// Chats the agent's own app saved for `cwd` on `remote_host`, minus the ones Wu runs itself.
     pub fn external_sessions(
         &mut self,
         kind: AgentKind,
         cwd: PathBuf,
+        remote_host: Option<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<ExternalSession>>> {
-        let harness = self.harness(kind);
+        let harness = match self.harness_on(kind, remote_host.as_deref()) {
+            Ok(harness) => harness,
+            Err(error) => return Task::ready(Err(error)),
+        };
         let listing = spawn_agent_work(cx, async move { harness.external_sessions(&cwd).await });
         cx.spawn(async move |this, cx| {
             let sessions = listing.await??;
@@ -4179,15 +4195,52 @@ impl AgentStore {
             .collect()
     }
 
-    /// The agent copies the saved chat on the first message, so the original stays as it was.
+    /// Agent processes outside Wu, such as the CLI or another editor, that have `session_id` open.
+    pub fn open_elsewhere(
+        &mut self,
+        kind: AgentKind,
+        remote_host: Option<String>,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<OpenElsewhere>>> {
+        let harness = match self.harness_on(kind, remote_host.as_deref()) {
+            Ok(harness) => harness,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let check = spawn_agent_work(cx, async move { harness.open_elsewhere(&session_id).await });
+        cx.background_spawn(async move { Ok(check.await??) })
+    }
+
+    pub fn close_elsewhere(
+        &mut self,
+        kind: AgentKind,
+        remote_host: Option<String>,
+        open: Vec<OpenElsewhere>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let harness = match self.harness_on(kind, remote_host.as_deref()) {
+            Ok(harness) => harness,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let closing = spawn_agent_work(cx, async move { harness.close_elsewhere(&open).await });
+        cx.background_spawn(async move { Ok(closing.await??) })
+    }
+
+    /// `Continue` runs the saved chat itself from then on; `Copy` has the agent copy it on the
+    /// first message, so the original stays as it was.
     pub fn continue_external(
         &mut self,
         kind: AgentKind,
         cwd: PathBuf,
+        remote_host: Option<String>,
         external: ExternalSession,
+        mode: ContinueMode,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<AgentSession>>> {
-        let harness = self.harness(kind);
+        let harness = match self.harness_on(kind, remote_host.as_deref()) {
+            Ok(harness) => harness,
+            Err(error) => return Task::ready(Err(error)),
+        };
         let history = spawn_agent_work(cx, {
             let cwd = cwd.clone();
             let id = external.id.clone();
@@ -4199,8 +4252,14 @@ impl AgentStore {
                 let mut metadata =
                     SessionMetadata::new(kind, cwd, this.new_chat_settings(kind, cx));
                 metadata.title = agent_title(&external.title);
-                metadata.imported_from = Some(external.id.clone());
-                metadata.fork_source = Some(external.id);
+                metadata.remote_host = remote_host;
+                match mode {
+                    ContinueMode::Continue => metadata.native_session_id = Some(external.id),
+                    ContinueMode::Copy => {
+                        metadata.imported_from = Some(external.id.clone());
+                        metadata.fork_source = Some(external.id);
+                    }
+                }
                 let session =
                     this.insert_session(metadata, SavedTranscript::EntriesOnly(Vec::new()), cx)?;
                 session.update(cx, |session, cx| {

@@ -242,11 +242,29 @@ pub trait Harness: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Other programs, such as the agent's CLI or another editor, that have this saved chat open.
+    async fn open_elsewhere(&self, _session_id: &str) -> Result<Vec<OpenElsewhere>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    /// Stops the agent processes that have a chat open elsewhere, so this app can continue it.
+    async fn close_elsewhere(&self, _open: &[OpenElsewhere]) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
     async fn run(
         &self,
         request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError>;
+}
+
+/// An agent process, outside this app, that has a saved chat open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenElsewhere {
+    pub pid: u32,
+    /// Where it was started from, such as `cli` or `claude-vscode`.
+    pub entrypoint: Option<String>,
 }
 
 pub mod accounts;

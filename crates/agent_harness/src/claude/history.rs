@@ -12,10 +12,8 @@ use crate::{AgentEvent, ExternalSession, HarnessError};
 const TITLE_LIMIT: usize = 120;
 
 /// The CLI names each project folder after its path with every other character turned into `-`.
-fn project_dir(config_dir: &Path, cwd: &Path) -> PathBuf {
-    let encoded: String = cwd
-        .to_string_lossy()
-        .chars()
+pub(crate) fn project_folder_name(cwd: &str) -> String {
+    cwd.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() {
                 character
@@ -23,8 +21,71 @@ fn project_dir(config_dir: &Path, cwd: &Path) -> PathBuf {
                 '-'
             }
         })
-        .collect();
-    config_dir.join("projects").join(encoded)
+        .collect()
+}
+
+fn project_dir(config_dir: &Path, cwd: &Path) -> PathBuf {
+    config_dir
+        .join("projects")
+        .join(project_folder_name(&cwd.to_string_lossy()))
+}
+
+fn parse_records(bytes: &[u8]) -> Vec<Value> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .collect()
+}
+
+/// Starts each chat in a listing made on another machine; see `REMOTE_LIST_SESSIONS`.
+pub(crate) const LISTING_FILE_MARKER: u8 = 0x1e;
+
+/// Chats from a listing of the lines that can hold their titles, made on the machine they live on.
+pub(crate) fn sessions_from_listing(listing: &[u8]) -> Vec<ExternalSession> {
+    let mut sessions = Vec::new();
+    let mut current: Option<(String, i64, Vec<Value>)> = None;
+    let mut finish = |current: Option<(String, i64, Vec<Value>)>| {
+        if let Some((id, updated_at, records)) = current
+            && valid_session_id(&id)
+            && let Some(title) = session_title(&records)
+        {
+            sessions.push(ExternalSession {
+                id,
+                title,
+                updated_at,
+            });
+        }
+    };
+    for line in listing.split(|byte| *byte == b'\n') {
+        if let Some(header) = line.strip_prefix(&[LISTING_FILE_MARKER]) {
+            finish(current.take());
+            let header = String::from_utf8_lossy(header);
+            let mut fields = header.trim_end().split('\t');
+            let id = fields.next().unwrap_or_default().to_owned();
+            let updated_at = fields
+                .next()
+                .and_then(|seconds| seconds.trim().parse().ok())
+                .unwrap_or(0);
+            current = Some((id, updated_at, Vec::new()));
+        } else if let Some((_, _, records)) = current.as_mut()
+            && let Ok(record) = serde_json::from_slice::<Value>(line)
+        {
+            records.push(record);
+        }
+    }
+    finish(current.take());
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+    sessions.truncate(MAX_LISTED_SESSIONS);
+    sessions
+}
+
+/// A chat file's contents, read on the machine it lives on, replayed as events.
+pub(crate) fn history_from_contents(contents: &[u8]) -> Vec<AgentEvent> {
+    history_events(&parse_records(contents))
+}
+
+pub(crate) fn is_session_id(id: &str) -> bool {
+    valid_session_id(id)
 }
 
 fn valid_session_id(id: &str) -> bool {

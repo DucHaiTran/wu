@@ -3,9 +3,11 @@ use crate::{
     NewCodexChat, NewOpencodeChat, ToggleFocus,
     chat_style::{accent, ink, selected_row, text_faint, ui, wash, working_animation},
     chat_view::ChatView,
-    session::{AgentSession, AgentStore, ChatListPrefs, ChatOutcome, SessionSummary},
+    session::{
+        AgentSession, AgentStore, ChatListPrefs, ChatOutcome, ContinueMode, SessionSummary,
+    },
 };
-use agent_harness::{ExternalSession, LocalCommand, RemoteCommand, RemoteHost};
+use agent_harness::{ExternalSession, LocalCommand, OpenElsewhere, RemoteCommand, RemoteHost};
 use anyhow::Result;
 use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
@@ -178,6 +180,214 @@ pub(crate) fn register_remote_host(project: &Entity<Project>, store: &Entity<Age
     }
 }
 
+/// A chat the agent's own app saved, such as one started in its CLI or in another editor.
+pub(crate) struct SavedChatToContinue {
+    pub(crate) kind: AgentKind,
+    pub(crate) root: PathBuf,
+    pub(crate) remote_host: Option<String>,
+    pub(crate) session: ExternalSession,
+}
+
+/// Names the programs that have a chat open, for the warning shown before taking it over.
+fn open_places(open: &[OpenElsewhere]) -> String {
+    let mut places: Vec<String> = Vec::new();
+    for process in open {
+        let place = match process.entrypoint.as_deref() {
+            Some("claude-vscode") => "VS Code".to_string(),
+            Some("cli") => t!("Claude Code in a terminal").to_string(),
+            Some("9remote") => "9remote".to_string(),
+            Some(other) => other.to_string(),
+            None => t!("another program").to_string(),
+        };
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    places.join(", ")
+}
+
+fn show_open_error(workspace: &WeakEntity<Workspace>, error: anyhow::Error, cx: &mut AsyncWindowContext) {
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.show_toast(
+                Toast::new(
+                    NotificationId::unique::<AgentPanel>(),
+                    t!("Couldn't open the chat: {error}", error = format!("{error:#}")).to_string(),
+                ),
+                cx,
+            )
+        })
+        .log_err();
+}
+
+/// Keeps one chat wherever it is opened: Wu continues the saved chat itself unless another
+/// program has it open, and then asks whether to stop it there or continue in a copy.
+pub(crate) fn continue_saved_chat(
+    store: Entity<AgentStore>,
+    workspace: WeakEntity<Workspace>,
+    chat: SavedChatToContinue,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let SavedChatToContinue {
+        kind,
+        root,
+        remote_host,
+        session,
+    } = chat;
+    let check = store.update(cx, |store, cx| {
+        store.open_elsewhere(kind, remote_host.clone(), session.id.clone(), cx)
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let opening = async {
+                let mode = match check.await {
+                    Err(error) => {
+                        // Not knowing where the chat is open, a copy can't clash with anything.
+                        log::warn!("couldn't check where the saved chat is open: {error:#}");
+                        ContinueMode::Copy
+                    }
+                    Ok(open) if open.is_empty() => ContinueMode::Continue,
+                    Ok(open) => {
+                        let answer = cx.update(|window, cx| {
+                            window.prompt(
+                                PromptLevel::Warning,
+                                &t!("This chat is open in {place}.", place = open_places(&open)),
+                                Some(&t!(
+                                    "Wu can stop it there and continue it here, so it stays one chat. Stopping it ends any reply being written there. Or Wu can continue in a copy and leave it open there."
+                                )),
+                                &[
+                                    PromptButton::new(t!("Stop It There and Continue Here")),
+                                    PromptButton::new(t!("Continue in a Copy")),
+                                    PromptButton::cancel(t!("Cancel")),
+                                ],
+                                cx,
+                            )
+                        })?;
+                        match answer.await.ok() {
+                            Some(0) => {
+                                store
+                                    .update(cx, |store, cx| {
+                                        store.close_elsewhere(kind, remote_host.clone(), open, cx)
+                                    })
+                                    .await?;
+                                ContinueMode::Continue
+                            }
+                            Some(1) => ContinueMode::Copy,
+                            _ => return Ok(None),
+                        }
+                    }
+                };
+                let continued = store
+                    .update(cx, |store, cx| {
+                        store.continue_external(kind, root, remote_host, session, mode, cx)
+                    })
+                    .await?;
+                anyhow::Ok(Some(continued))
+            };
+            match opening.await {
+                Ok(Some(continued)) => workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        open_chat(workspace, continued, window, cx)
+                    })
+                    .log_err(),
+                Ok(None) => None,
+                Err(error) => {
+                    show_open_error(&workspace, error, cx);
+                    None
+                }
+            };
+        })
+        .detach();
+}
+
+/// Opens one of Wu's own chats, first asking what to do when another program has it open.
+fn open_wu_chat(
+    store: Entity<AgentStore>,
+    workspace: WeakEntity<Workspace>,
+    id: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let native = store.read(cx).sessions_metadata().find_map(|metadata| {
+        (metadata.id == id.as_ref())
+            .then(|| {
+                metadata
+                    .native_session_id
+                    .clone()
+                    .map(|native| (metadata.kind, metadata.remote_host.clone(), native))
+            })
+            .flatten()
+    });
+    let check = native.map(|(kind, remote_host, native)| {
+        let check = store.update(cx, |store, cx| {
+            store.open_elsewhere(kind, remote_host.clone(), native, cx)
+        });
+        (kind, remote_host, check)
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let opening = async {
+                let mut copy = false;
+                if let Some((kind, remote_host, check)) = check {
+                    match check.await {
+                        Err(error) => log::warn!("couldn't check where the chat is open: {error:#}"),
+                        Ok(open) if open.is_empty() => {}
+                        Ok(open) => {
+                            let answer = cx.update(|window, cx| {
+                                window.prompt(
+                                    PromptLevel::Warning,
+                                    &t!("This chat is open in {place}.", place = open_places(&open)),
+                                    Some(&t!(
+                                        "Wu can stop it there and open it here, so it stays one chat. Stopping it ends any reply being written there. Or Wu can open a copy and leave it open there."
+                                    )),
+                                    &[
+                                        PromptButton::new(t!("Stop It There and Open Here")),
+                                        PromptButton::new(t!("Open a Copy")),
+                                        PromptButton::cancel(t!("Cancel")),
+                                    ],
+                                    cx,
+                                )
+                            })?;
+                            match answer.await.ok() {
+                                Some(0) => {
+                                    store
+                                        .update(cx, |store, cx| {
+                                            store.close_elsewhere(kind, remote_host, open, cx)
+                                        })
+                                        .await?;
+                                }
+                                Some(1) => copy = true,
+                                _ => return Ok(None),
+                            }
+                        }
+                    }
+                }
+                let session = if copy {
+                    store
+                        .update(cx, |store, cx| store.fork_session(&id, false, cx))
+                        .await?
+                } else {
+                    store.update(cx, |store, cx| store.open_session(&id, cx)).await?
+                };
+                anyhow::Ok(Some(session))
+            };
+            match opening.await {
+                Ok(Some(session)) => workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        open_chat(workspace, session, window, cx)
+                    })
+                    .log_err(),
+                Ok(None) => None,
+                Err(error) => {
+                    show_open_error(&workspace, error, cx);
+                    None
+                }
+            };
+        })
+        .detach();
+}
+
 fn new_chat(
     workspace: &mut Workspace,
     kind: AgentKind,
@@ -321,6 +531,7 @@ pub struct AgentPanel {
 struct ExternalChat {
     kind: AgentKind,
     root: PathBuf,
+    remote_host: Option<String>,
     session: ExternalSession,
 }
 
@@ -415,28 +626,25 @@ impl AgentPanel {
         if !agent_chat_enabled(cx) {
             return;
         }
-        // Wu can't read the chats saved on a remote machine yet.
-        if self.project.read(cx).is_via_remote_server() {
-            self.external_chats.clear();
-            self.external_load = None;
-            return;
-        }
         let enabled = AgentChatSettings::get_global(cx).agents().to_vec();
         let roots = chat_roots(&self.project, cx);
         self.external_roots = roots.clone();
+        let remote_host = remote_host_key(&self.project, cx);
         let listings: Vec<_> = LISTED_EXTERNAL_AGENTS
             .iter()
             .copied()
             .filter(|kind| enabled.contains(kind))
+            .filter(|kind| remote_host.is_none() || kind.runs_on_remote_machines())
             .flat_map(|kind| roots.iter().map(move |root| (kind, root.clone())))
             .map(|(kind, root)| {
                 let listing = self.store.update(cx, |store, cx| {
-                    store.external_sessions(kind, root.clone(), cx)
+                    store.external_sessions(kind, root.clone(), remote_host.clone(), cx)
                 });
                 (kind, root, listing)
             })
             .collect();
         self.external_load = Some(cx.spawn(async move |this, cx| {
+            let remote_host = remote_host;
             let mut chats = Vec::new();
             for (kind, root, listing) in listings {
                 match listing.await {
@@ -444,6 +652,7 @@ impl AgentPanel {
                         ExternalChat {
                             kind,
                             root: root.clone(),
+                            remote_host: remote_host.clone(),
                             session,
                         }
                     })),
@@ -468,47 +677,22 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let opening = self.store.update(cx, |store, cx| {
-            store.continue_external(chat.kind, chat.root, chat.session, cx)
-        });
-        let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| match opening.await {
-            Ok(session) => workspace
-                .update_in(cx, |workspace, window, cx| {
-                    open_chat(workspace, session, window, cx)
-                })
-                .log_err(),
-            Err(error) => workspace
-                .update(cx, |workspace, cx| {
-                    workspace.show_toast(
-                        Toast::new(
-                            NotificationId::unique::<AgentPanel>(),
-                            t!(
-                                "Couldn't open the chat: {error}",
-                                error = format!("{error:#}")
-                            )
-                            .to_string(),
-                        ),
-                        cx,
-                    )
-                })
-                .log_err(),
-        })
-        .detach();
+        continue_saved_chat(
+            self.store.clone(),
+            self.workspace.clone(),
+            SavedChatToContinue {
+                kind: chat.kind,
+                root: chat.root,
+                remote_host: chat.remote_host,
+                session: chat.session,
+            },
+            window,
+            cx,
+        );
     }
 
     fn open_session(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self
-            .store
-            .update(cx, |store, cx| store.open_session(&id, cx));
-        let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let session = task.await?;
-            workspace.update_in(cx, |workspace, window, cx| {
-                open_chat(workspace, session, window, cx)
-            })
-        })
-        .detach_and_log_err(cx);
+        open_wu_chat(self.store.clone(), self.workspace.clone(), id, window, cx);
     }
 
     fn fork(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
@@ -1527,7 +1711,7 @@ impl AgentPanel {
             .hover(move |style| style.bg(hover).text_color(text))
             .cursor_pointer()
             .tooltip(Tooltip::text(if row.continued {
-                t!("Already continued in Wu; this makes another copy")
+                t!("Wu already continued this chat in a copy")
             } else {
                 t!("Continue this chat in Wu")
             }))

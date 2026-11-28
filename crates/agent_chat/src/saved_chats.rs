@@ -11,33 +11,26 @@ use settings::Settings as _;
 use time::OffsetDateTime;
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
-use workspace::{ModalView, Toast, Workspace, notifications::NotificationId};
+use workspace::{ModalView, Workspace};
 
 use crate::{
     AgentChatSettings, AgentKind,
-    agent_panel::{chat_roots, format_time_ago, open_chat, store_for},
+    agent_panel::{
+        SavedChatToContinue, chat_roots, continue_saved_chat, format_time_ago, remote_host_key,
+        store_for,
+    },
     model_picker::agent_icon,
     session::AgentStore,
 };
 
 pub(crate) fn toggle(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let project = workspace.project().clone();
-    if project.read(cx).is_via_remote_server() {
-        workspace.show_toast(
-            Toast::new(
-                NotificationId::unique::<SavedChatPicker>(),
-                t!("Continuing saved chats only works in local projects for now.").to_string(),
-            )
-            .autohide(),
-            cx,
-        );
-        return;
-    }
     let roots = chat_roots(&project, cx);
+    let remote_host = remote_host_key(&project, cx);
     let store = store_for(workspace, cx);
     let weak_workspace = cx.entity().downgrade();
     workspace.toggle_modal(window, cx, move |window, cx| {
-        SavedChatPicker::new(store, roots, weak_workspace, window, cx)
+        SavedChatPicker::new(store, roots, remote_host, weak_workspace, window, cx)
     });
 }
 
@@ -49,15 +42,22 @@ impl SavedChatPicker {
     fn new(
         store: Entity<AgentStore>,
         roots: Vec<PathBuf>,
+        remote_host: Option<String>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let agents = AgentChatSettings::get_global(cx).agents().to_vec();
+        let agents: Vec<AgentKind> = AgentChatSettings::get_global(cx)
+            .agents()
+            .iter()
+            .copied()
+            .filter(|kind| remote_host.is_none() || kind.runs_on_remote_machines())
+            .collect();
         let delegate = SavedChatDelegate {
             modal: cx.entity().downgrade(),
             workspace,
             store: store.clone(),
+            remote_host: remote_host.clone(),
             shows_folders: roots.len() > 1,
             chats: Vec::new(),
             matches: Vec::new(),
@@ -72,7 +72,7 @@ impl SavedChatPicker {
             for root in roots {
                 for kind in agents.iter().copied() {
                     let listing = store.update(cx, |store, cx| {
-                        store.external_sessions(kind, root.clone(), cx)
+                        store.external_sessions(kind, root.clone(), remote_host.clone(), cx)
                     });
                     let root = root.clone();
                     let load = cx.spawn_in(window, async move |picker, cx| {
@@ -140,6 +140,7 @@ pub(crate) struct SavedChatDelegate {
     modal: WeakEntity<SavedChatPicker>,
     workspace: WeakEntity<Workspace>,
     store: Entity<AgentStore>,
+    remote_host: Option<String>,
     shows_folders: bool,
     chats: Vec<SavedChat>,
     matches: Vec<usize>,
@@ -230,34 +231,18 @@ impl PickerDelegate for SavedChatDelegate {
         else {
             return;
         };
-        let opening = self.store.update(cx, |store, cx| {
-            store.continue_external(chat.kind, chat.root, chat.session, cx)
-        });
-        let workspace = self.workspace.clone();
-        window
-            .spawn(cx, async move |cx| match opening.await {
-                Ok(session) => workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        open_chat(workspace, session, window, cx)
-                    })
-                    .log_err(),
-                Err(error) => workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<SavedChatPicker>(),
-                                t!(
-                                    "Couldn't open the chat: {error}",
-                                    error = format!("{error:#}")
-                                )
-                                .to_string(),
-                            ),
-                            cx,
-                        )
-                    })
-                    .log_err(),
-            })
-            .detach();
+        continue_saved_chat(
+            self.store.clone(),
+            self.workspace.clone(),
+            SavedChatToContinue {
+                kind: chat.kind,
+                root: chat.root,
+                remote_host: self.remote_host.clone(),
+                session: chat.session,
+            },
+            window,
+            cx,
+        );
         self.dismissed(window, cx);
     }
 

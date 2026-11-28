@@ -76,6 +76,80 @@ fn resolve_claude_executable() -> Option<PathBuf> {
     crate::executable::find_on_paths("claude", extra)
 }
 
+/// Registry entries for `session_id`, minus Wu's own agents, which keep a chat open while it runs.
+fn open_elsewhere_in(registry: &[Value], session_id: &str) -> Vec<crate::OpenElsewhere> {
+    registry
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(session_id))
+        })
+        .filter_map(|entry| {
+            let entrypoint = entry
+                .get("entrypoint")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if entrypoint.as_deref() == Some(ENTRYPOINT) {
+                return None;
+            }
+            let pid = u32::try_from(entry.get("pid").and_then(Value::as_u64)?).ok()?;
+            Some(crate::OpenElsewhere { pid, entrypoint })
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+async fn local_process_is_running(pid: u32) -> bool {
+    let mut tasklist = crate::process::command("tasklist");
+    tasklist
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    match tasklist.output().await {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")),
+        Err(error) => {
+            log::warn!("couldn't check whether process {pid} is running: {error}");
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn local_process_is_running(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+async fn stop_local_process(pid: u32) -> Result<(), HarnessError> {
+    #[cfg(windows)]
+    {
+        let mut taskkill = crate::process::command("taskkill");
+        taskkill
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = taskkill.status().await.map_err(HarnessError::Io)?;
+        if !status.success() {
+            return Err(HarnessError::Protocol(
+                t!("couldn't stop process {pid}", pid = pid).to_string(),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let pid = i32::try_from(pid)
+            .map_err(|error| HarnessError::Protocol(error.to_string()))?;
+        crate::send_signal(&pid, crate::Signal::Term);
+    }
+    Ok(())
+}
+
 fn option_is_on(options: &serde_json::Map<String, Value>, key: &str) -> bool {
     match options.get(key) {
         Some(Value::Bool(b)) => *b,
@@ -90,6 +164,31 @@ const ENTRYPOINT: &str = "wu";
 /// Commands over SSH run in a non-login shell, which often lacks the installer's bin folders.
 const REMOTE_LAUNCH: &str =
     "PATH=\"$HOME/.local/bin:$HOME/.claude/local:$PATH\"; exec claude \"$@\"";
+
+/// Lists a project's chats on the remote machine as a marker line per chat (id, then modified
+/// time) followed by only the lines that can hold its title, since chat files can be huge.
+const REMOTE_LIST_SESSIONS: &str = r#"dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$1"
+[ -d "$dir" ] || exit 0
+for file in "$dir"/*.jsonl; do
+  [ -f "$file" ] || continue
+  modified=$(stat -c %Y "$file" 2>/dev/null || stat -f %m "$file")
+  printf '\036%s\t%s\n' "$(basename "$file" .jsonl)" "$modified"
+  grep -E '"type":"(custom-title|ai-title|summary)"' "$file" | cut -c 1-20000
+  grep -m 30 '"type":"user"' "$file" | cut -c 1-20000
+done"#;
+
+const REMOTE_READ_SESSION: &str =
+    r#"cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$1/$2.jsonl""#;
+
+/// Prints the registry entry of each Claude Code process that is still running.
+const REMOTE_LIVE_SESSIONS: &str = r#"for file in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json; do
+  [ -f "$file" ] || continue
+  kill -0 "$(basename "$file" .json)" 2>/dev/null || continue
+  tr -d '\n' < "$file"
+  echo
+done"#;
+
+const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct ClaudeHarness {
     executable: Option<PathBuf>,
@@ -140,6 +239,77 @@ impl ClaudeHarness {
 
     fn config_dir(&self) -> PathBuf {
         self.config_dir.clone().unwrap_or_else(claude_config_dir)
+    }
+
+    /// Runs a POSIX shell `script` with `args` on the remote host and returns what it printed.
+    async fn remote_output(
+        &self,
+        host: &crate::RemoteHost,
+        script: &str,
+        args: &[String],
+    ) -> Result<Vec<u8>, HarnessError> {
+        let mut shell_args = vec!["-c".to_string(), script.to_string(), "wu".to_string()];
+        shell_args.extend(args.iter().cloned());
+        let mut cmd = host.command(crate::RemoteCommand {
+            program: "sh".to_string(),
+            args: shell_args,
+            env: Vec::new(),
+            cwd: None,
+        })?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(REMOTE_COMMAND_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| HarnessError::Protocol(n!("The remote machine didn't answer in time.").into()))?
+            .map_err(HarnessError::Io)?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(HarnessError::Protocol(
+                t!("couldn't reach the remote machine: {error}", error = detail).to_string(),
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    async fn live_registry(&self) -> Result<Vec<Value>, HarnessError> {
+        if let Some(host) = &self.remote {
+            let output = self.remote_output(host, REMOTE_LIVE_SESSIONS, &[]).await?;
+            return Ok(output
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .collect());
+        }
+        let sessions_dir = self.config_dir().join("sessions");
+        let entries = tokio::task::spawn_blocking(move || {
+            std::fs::read_dir(&sessions_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension == "json")
+                })
+                .filter_map(|entry| std::fs::read(entry.path()).ok())
+                .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| HarnessError::Protocol(error.to_string()))?;
+        let mut live = Vec::new();
+        for entry in entries {
+            let pid = entry.get("pid").and_then(Value::as_u64);
+            if let Some(pid) = pid.and_then(|pid| u32::try_from(pid).ok())
+                && pid != std::process::id()
+                && local_process_is_running(pid).await
+            {
+                live.push(entry);
+            }
+        }
+        Ok(live)
     }
 
     /// Starts `claude` with `args`, on the remote host when there is one.
@@ -699,9 +869,12 @@ impl Harness for ClaudeHarness {
         &self,
         cwd: &std::path::Path,
     ) -> Result<Vec<ExternalSession>, HarnessError> {
-        if self.remote.is_some() {
-            // Listing chats saved on the remote machine isn't supported yet.
-            return Ok(Vec::new());
+        if let Some(host) = &self.remote {
+            let folder = history::project_folder_name(&cwd.to_string_lossy());
+            let listing = self
+                .remote_output(host, REMOTE_LIST_SESSIONS, &[folder])
+                .await?;
+            return Ok(history::sessions_from_listing(&listing));
         }
         let config_dir = self.config_dir();
         let cwd = cwd.to_owned();
@@ -716,10 +889,17 @@ impl Harness for ClaudeHarness {
         cwd: &std::path::Path,
         session_id: &str,
     ) -> Result<Vec<AgentEvent>, HarnessError> {
-        if self.remote.is_some() {
-            return Err(HarnessError::Protocol(
-                n!("Chats saved on a remote machine can't be opened yet.").into(),
-            ));
+        if let Some(host) = &self.remote {
+            if !history::is_session_id(session_id) {
+                return Err(HarnessError::Protocol(format!(
+                    "not a Claude Code chat id: {session_id}"
+                )));
+            }
+            let folder = history::project_folder_name(&cwd.to_string_lossy());
+            let contents = self
+                .remote_output(host, REMOTE_READ_SESSION, &[folder, session_id.to_owned()])
+                .await?;
+            return Ok(history::history_from_contents(&contents));
         }
         let config_dir = self.config_dir();
         let cwd = cwd.to_owned();
@@ -738,6 +918,27 @@ impl Harness for ClaudeHarness {
                 Ok(self.fallback_models())
             }
         }
+    }
+
+    async fn open_elsewhere(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::OpenElsewhere>, HarnessError> {
+        Ok(open_elsewhere_in(&self.live_registry().await?, session_id))
+    }
+
+    async fn close_elsewhere(&self, open: &[crate::OpenElsewhere]) -> Result<(), HarnessError> {
+        if let Some(host) = &self.remote {
+            let pids: Vec<String> = open.iter().map(|process| process.pid.to_string()).collect();
+            if !pids.is_empty() {
+                self.remote_output(host, r#"kill "$@""#, &pids).await?;
+            }
+            return Ok(());
+        }
+        for process in open {
+            stop_local_process(process.pid).await?;
+        }
+        Ok(())
     }
 
     async fn run(
@@ -1962,6 +2163,71 @@ mod tests {
                 .env
                 .iter()
                 .any(|(key, value)| key == "CLAUDE_CODE_ENTRYPOINT" && value == ENTRYPOINT)
+        );
+    }
+
+    #[test]
+    fn chats_open_in_other_programs_are_found_but_wus_own_agents_are_not() {
+        let registry = vec![
+            json!({"pid": 10, "sessionId": "ABC", "entrypoint": "claude-vscode"}),
+            json!({"pid": 11, "sessionId": "abc", "entrypoint": ENTRYPOINT}),
+            json!({"pid": 12, "sessionId": "other", "entrypoint": "cli"}),
+            json!({"pid": 13, "sessionId": "abc"}),
+            json!({"sessionId": "abc", "entrypoint": "cli"}),
+        ];
+        assert_eq!(
+            open_elsewhere_in(&registry, "abc"),
+            [
+                crate::OpenElsewhere {
+                    pid: 10,
+                    entrypoint: Some("claude-vscode".into()),
+                },
+                crate::OpenElsewhere {
+                    pid: 13,
+                    entrypoint: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_listings_become_chats_with_titles_newest_first() {
+        let marker = history::LISTING_FILE_MARKER as char;
+        let listing = format!(
+            "{marker}old-chat\t100\n\
+             {{\"type\":\"user\",\"message\":{{\"content\":\"First question\"}}}}\n\
+             {marker}new-chat\t200\n\
+             {{\"type\":\"ai-title\",\"aiTitle\":\"Named by Claude\"}}\n\
+             {{\"type\":\"user\",\"message\":{{\"content\":\"Hello\"}}}}\n\
+             {marker}empty-chat\t300\n\
+             {marker}bad id!\t400\n\
+             {{\"type\":\"user\",\"message\":{{\"content\":\"Hi\"}}}}\n"
+        );
+        let sessions = history::sessions_from_listing(listing.as_bytes());
+        let found: Vec<(&str, &str, i64)> = sessions
+            .iter()
+            .map(|session| {
+                (
+                    session.id.as_str(),
+                    session.title.as_str(),
+                    session.updated_at,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("new-chat", "Named by Claude", 200),
+                ("old-chat", "First question", 100),
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_chats_are_read_from_the_cli_project_folder() {
+        assert_eq!(
+            history::project_folder_name("/home/hai-td/openproject_code"),
+            "-home-hai-td-openproject-code"
         );
     }
 
