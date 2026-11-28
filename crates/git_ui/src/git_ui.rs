@@ -34,7 +34,7 @@ use wu_actions;
 
 use crate::{
     commit_view::CommitView,
-    git_panel::{GitPanel, GitStatusEntry, RemoteOperationKind},
+    git_panel::{DiffTarget, GitPanel, GitStatusEntry, RemoteOperationKind},
     solo_diff_view::SoloDiffView,
     text_diff_view::TextDiffView,
 };
@@ -422,8 +422,16 @@ fn open_file_diff(
     cx: &mut App,
 ) {
     window.defer(cx, move |window, cx| {
-        SoloDiffView::open_or_focus(entry, repository, workspace.clone(), false, window, cx)
-            .detach_and_notify_err(workspace, window, cx);
+        SoloDiffView::open_or_focus(
+            entry,
+            repository,
+            workspace.clone(),
+            DiffTarget::Uncommitted,
+            false,
+            window,
+            cx,
+        )
+        .detach_and_notify_err(workspace, window, cx);
     });
 }
 
@@ -1262,7 +1270,9 @@ mod remote_button {
         let left = ButtonLike::new_rounded_left(format!("split-button-left-{}", id))
             .layer(ElevationIndex::ModalSurface)
             .size(ButtonSize::Compact)
-            .when(emphasized, |this| this.style(ButtonStyle::Tinted(TintColor::Accent)))
+            .when(emphasized, |this| {
+                this.style(ButtonStyle::Tinted(TintColor::Accent))
+            })
             .disabled(is_in_progress)
             .when(should_render_counts, |this| {
                 this.child(

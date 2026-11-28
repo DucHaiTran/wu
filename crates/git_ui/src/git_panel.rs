@@ -908,10 +908,14 @@ impl StageIntent {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiffTarget {
+/// Which two versions of a file a diff compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffTarget {
+    /// The last commit against the file on disk.
     Uncommitted,
+    /// The last commit against the staged version.
     Staged,
+    /// The staged version against the file on disk.
     Unstaged,
 }
 
@@ -2787,17 +2791,19 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         maybe!({
-            let entry = self
-                .entries
-                .get(self.selected_entry?)?
-                .status_entry()?
-                .clone();
+            let selected_entry = self.selected_entry?;
+            let entry = self.entries.get(selected_entry)?.status_entry()?.clone();
             let repository = self.active_repository.clone()?;
+            // Like VS Code, a file under "Changes" shows what isn't staged yet, and under
+            // "Staged Changes" what is.
+            let target =
+                Self::diff_target_for_section(self.section_for_entry_index(selected_entry));
 
             SoloDiffView::open_or_focus(
                 entry,
                 repository,
                 self.workspace.clone(),
+                target,
                 preview,
                 window,
                 cx,

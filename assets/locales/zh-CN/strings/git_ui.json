@@ -562,5 +562,7 @@
   "{count} Changed Files": "{count} 个已更改的文件",
   "{count} Commits": "{count} 个提交",
   "{count} selected": "已选 {count} 个",
-  "{field} can't be empty.": "{field}不能为空。"
+  "{field} can't be empty.": "{field}不能为空。",
+  "{file} (Staged)": "{file}（已暂存）",
+  "{file} (Unstaged)": "{file}（未暂存）"
 }

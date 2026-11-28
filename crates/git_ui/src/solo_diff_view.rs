@@ -1,4 +1,8 @@
-use crate::{git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon};
+use crate::{
+    git_panel::{DiffTarget, GitStatusEntry},
+    git_panel_settings::GitPanelSettings,
+    git_status_icon,
+};
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
@@ -42,6 +46,8 @@ pub struct SoloDiffView {
     repository: Entity<Repository>,
     repository_id: RepositoryId,
     repo_path: RepoPath,
+    target: DiffTarget,
+    /// The file on disk, or for a staged diff, the staged version.
     buffer: Entity<Buffer>,
     diff: Entity<buffer_diff::BufferDiff>,
     editor: Entity<SplittableEditor>,
@@ -57,6 +63,7 @@ impl SoloDiffView {
         entry: GitStatusEntry,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,
+        target: DiffTarget,
         preview: bool,
         window: &mut Window,
         cx: &mut App,
@@ -68,11 +75,16 @@ impl SoloDiffView {
         let existing = workspace_entity
             .read(cx)
             .items_of_type::<SoloDiffView>(cx)
-            .find(|item| item.read(cx).matches(&repository, &entry.repo_path, cx));
+            .find(|item| {
+                item.read(cx)
+                    .matches(&repository, &entry.repo_path, target, cx)
+            });
         if let Some(existing) = existing {
             workspace_entity.update(cx, |workspace, cx| {
                 if !preview && let Some(pane) = workspace.pane_for(&existing) {
-                    pane.update(cx, |pane, _| pane.unpreview_item_if_preview(existing.entity_id()));
+                    pane.update(cx, |pane, _| {
+                        pane.unpreview_item_if_preview(existing.entity_id())
+                    });
                 }
                 workspace.activate_item(&existing, true, true, window, cx);
             });
@@ -98,11 +110,30 @@ impl SoloDiffView {
                     project.open_buffer(project_path.clone(), cx)
                 })
                 .await?;
-            let diff = project
-                .update(cx, |project, cx| {
-                    project.open_uncommitted_diff(buffer.clone(), cx)
-                })
-                .await?;
+            let (buffer, diff) = match target {
+                DiffTarget::Uncommitted => {
+                    let diff = project
+                        .update(cx, |project, cx| {
+                            project.open_uncommitted_diff(buffer.clone(), cx)
+                        })
+                        .await?;
+                    (buffer, diff)
+                }
+                DiffTarget::Unstaged => {
+                    let diff = project
+                        .update(cx, |project, cx| {
+                            project.open_unstaged_diff(buffer.clone(), cx)
+                        })
+                        .await?;
+                    (buffer, diff)
+                }
+                DiffTarget::Staged => {
+                    let (diff, index_buffer) = project
+                        .update(cx, |project, cx| project.open_staged_diff(buffer, cx))
+                        .await?;
+                    (index_buffer, diff)
+                }
+            };
 
             workspace_entity.update_in(cx, |workspace, window, cx| {
                 let workspace_handle = cx.entity();
@@ -111,6 +142,7 @@ impl SoloDiffView {
                         project,
                         repository,
                         repo_path,
+                        target,
                         buffer,
                         diff,
                         workspace_handle,
@@ -126,7 +158,14 @@ impl SoloDiffView {
                     } else {
                         None
                     };
-                    pane.add_item(Box::new(view.clone()), true, true, destination_index, window, cx);
+                    pane.add_item(
+                        Box::new(view.clone()),
+                        true,
+                        true,
+                        destination_index,
+                        window,
+                        cx,
+                    );
                 });
                 view
             })
@@ -137,6 +176,7 @@ impl SoloDiffView {
         project: Entity<Project>,
         repository: Entity<Repository>,
         repo_path: RepoPath,
+        target: DiffTarget,
         buffer: Entity<Buffer>,
         diff: Entity<buffer_diff::BufferDiff>,
         workspace: Entity<Workspace>,
@@ -158,6 +198,10 @@ impl SoloDiffView {
             );
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_should_serialize(false, cx);
+                // The staged version changes by staging and unstaging, not by typing.
+                if target == DiffTarget::Staged {
+                    editor.set_read_only(true);
+                }
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
                 let snapshot = editor.snapshot(window, cx);
                 editor.go_to_hunk_before_or_after_position(
@@ -191,6 +235,7 @@ impl SoloDiffView {
             repository,
             repository_id,
             repo_path,
+            target,
             buffer,
             diff,
             editor,
@@ -276,8 +321,16 @@ impl SoloDiffView {
         cx.notify();
     }
 
-    fn matches(&self, repository: &Entity<Repository>, repo_path: &RepoPath, cx: &App) -> bool {
-        self.repository_id == repository.read(cx).id && &self.repo_path == repo_path
+    fn matches(
+        &self,
+        repository: &Entity<Repository>,
+        repo_path: &RepoPath,
+        target: DiffTarget,
+        cx: &App,
+    ) -> bool {
+        self.repository_id == repository.read(cx).id
+            && &self.repo_path == repo_path
+            && self.target == target
     }
 
     fn button_states(&self, cx: &App) -> SoloDiffButtonStates {
@@ -308,7 +361,23 @@ impl SoloDiffView {
 
         let mut stage = false;
         let mut unstage = false;
-        for hunk in editor.diff_hunks_in_ranges(&ranges, &snapshot) {
+        // Only the last commit against the file on disk knows which parts are staged; the other
+        // diffs show only unstaged or only staged changes.
+        let has_hunks = editor
+            .diff_hunks_in_ranges(&ranges, &snapshot)
+            .next()
+            .is_some();
+        match self.target {
+            DiffTarget::Unstaged => stage = has_hunks,
+            DiffTarget::Staged => unstage = has_hunks,
+            DiffTarget::Uncommitted => {}
+        }
+        let secondary_hunks = if self.target == DiffTarget::Uncommitted {
+            editor.diff_hunks_in_ranges(&ranges, &snapshot).collect()
+        } else {
+            Vec::new()
+        };
+        for hunk in secondary_hunks {
             match hunk.status.secondary {
                 DiffHunkSecondaryStatus::HasSecondaryHunk
                 | DiffHunkSecondaryStatus::SecondaryHunkAdditionPending => {
@@ -335,7 +404,9 @@ impl SoloDiffView {
         SoloDiffButtonStates {
             stage,
             unstage,
-            restore: stage || unstage,
+            // Restoring puts back the diff's older version, which for staged changes would
+            // rewrite the file on disk.
+            restore: (stage || unstage) && self.target != DiffTarget::Staged,
             prev_next,
             selection,
             stage_file: stage_status.has_unstaged(),
@@ -393,7 +464,8 @@ impl Item for SoloDiffView {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        self.buffer
+        let name: SharedString = self
+            .buffer
             .read(cx)
             .file()
             .and_then(|file| {
@@ -404,13 +476,19 @@ impl Item for SoloDiffView {
                         .to_string(),
                 )
             })
+            .or_else(|| self.repo_path.file_name().map(|name| name.to_string()))
             .unwrap_or_else(|| {
                 self.repo_path
                     .as_ref()
                     .display(PathStyle::local())
                     .into_owned()
             })
-            .into()
+            .into();
+        match self.target {
+            DiffTarget::Uncommitted => name,
+            DiffTarget::Staged => t!("{file} (Staged)", file = name),
+            DiffTarget::Unstaged => t!("{file} (Unstaged)", file = name),
+        }
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
