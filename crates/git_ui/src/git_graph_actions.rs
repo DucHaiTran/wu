@@ -1,4 +1,9 @@
-use crate::{MergeSource, git_graph::GitGraph, git_panel::GitPanel, merge_into_current_branch};
+use crate::{
+    MergeSource,
+    git_graph::{GitGraph, GraphViewOptions},
+    git_panel::GitPanel,
+    merge_into_current_branch,
+};
 use anyhow::{Context as _, Result, anyhow};
 use askpass::AskPassDelegate;
 use collections::{HashMap, HashSet};
@@ -6,7 +11,7 @@ use editor::Editor;
 use futures::channel::oneshot;
 use git::{
     Oid,
-    repository::{FetchOptions, PushOptions, Remote},
+    repository::{FetchOptions, InitialGraphCommitData, PushOptions, Remote},
 };
 use git_ui_core::{askpass_modal::AskPassModal, notifications::show_error_toast};
 use gpui::{
@@ -191,6 +196,47 @@ pub(crate) fn load_commit_authors(
         cx,
     );
     cx.background_spawn(async move { Ok(parse_commit_authors(&task.await?)) })
+}
+
+/// The commits that only reflogs still mention, such as ones left behind by a reset or a rebase,
+/// newest first and each before its parents.
+pub(crate) fn load_reflog_commits(
+    runner: &GitRunner,
+    cx: &App,
+) -> Task<Result<Vec<Arc<InitialGraphCommitData>>>> {
+    let task = runner.run_checked(
+        git_args([
+            "log",
+            "--date-order",
+            "--format=%H %P",
+            "--ignore-missing",
+            "--reflog",
+            "--not",
+            "--branches",
+            "--remotes",
+            "--tags",
+            "HEAD",
+            "--",
+        ]),
+        cx,
+    );
+    cx.background_spawn(async move { Ok(parse_commit_parents(&task.await?)) })
+}
+
+fn parse_commit_parents(output: &str) -> Vec<Arc<InitialGraphCommitData>> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut shas = line.split_whitespace().map(|sha| sha.parse::<Oid>());
+            let sha = shas.next()?.ok()?;
+            let parents = shas.collect::<Result<SmallVec<[Oid; 1]>, _>>().ok()?;
+            Some(Arc::new(InitialGraphCommitData {
+                sha,
+                parents,
+                ref_names: Vec::new(),
+            }))
+        })
+        .collect()
 }
 
 fn parse_commit_authors(output: &str) -> Vec<(Oid, SharedString)> {
@@ -673,6 +719,31 @@ impl GraphActions {
                     args,
                     Some(t!("Created branch {branch}", branch = name)),
                     window,
+                    cx,
+                );
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn cherry_pick(&self, sha: Oid, window: &mut Window, cx: &mut App) {
+        let actions = self.clone();
+        self.confirm(
+            t!(
+                "Cherry-pick {sha} onto {branch}?",
+                sha = sha.display_short(),
+                branch = self.current_branch_label(cx)
+            ),
+            Some(t!(
+                "A new commit with its changes is added to the current branch."
+            )),
+            t!("Cherry-pick"),
+            move |_, cx| {
+                merge_into_current_branch(
+                    MergeSource::Commit(sha),
+                    actions.repository.clone(),
+                    actions.workspace.clone(),
                     cx,
                 );
             },
@@ -1718,16 +1789,9 @@ pub(crate) fn add_commit_actions(
             let actions = actions.clone();
             move |window, cx| actions.checkout_commit(sha, window, cx)
         })
-        .entry(t!("Cherry-pick"), None, {
+        .entry(t!("Cherry-pick…"), None, {
             let actions = actions.clone();
-            move |_, cx| {
-                merge_into_current_branch(
-                    MergeSource::Commit(sha),
-                    actions.repository.clone(),
-                    actions.workspace.clone(),
-                    cx,
-                );
-            }
+            move |window, cx| actions.cherry_pick(sha, window, cx)
         })
         .entry(t!("Revert…"), None, {
             let actions = actions.clone();
@@ -2616,13 +2680,15 @@ impl RepositorySettingsModal {
         self.save_form(window, cx);
     }
 
+    /// The git commands that save the form, the remote to fetch afterwards, and the settings they remove.
     fn form_commands(
         &self,
         cx: &App,
-    ) -> Result<(Vec<(Vec<String>, bool)>, Option<SharedString>), SharedString> {
+    ) -> Result<(Vec<(Vec<String>, bool)>, Option<SharedString>, Vec<String>), SharedString> {
         let Some(form) = &self.form else {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, Vec::new()));
         };
+        let mut removed = Vec::new();
         let text = |editor: &Entity<Editor>| editor.read(cx).text(cx).trim().to_string();
         let mut commands: Vec<(Vec<String>, bool)> = Vec::new();
         let mut fetch_remote = None;
@@ -2682,6 +2748,7 @@ impl RepositorySettingsModal {
                         }
                         if original.push_url.clone().unwrap_or_default() != push_url {
                             if push_url.is_empty() {
+                                removed.push(format!("remote.{name}.pushurl"));
                                 // Unsetting a value that isn't set fails, which is fine.
                                 commands.push((
                                     vec![
@@ -2713,8 +2780,23 @@ impl RepositorySettingsModal {
                 global,
             } => {
                 let scope = if *global { "--global" } else { "--local" };
+                let current = [
+                    ("user.name", &self.user_name),
+                    ("user.email", &self.user_email),
+                ];
                 for (key, value) in [("user.name", text(name)), ("user.email", text(email))] {
                     if value.is_empty() {
+                        let is_set = current.iter().any(|(current_key, current_value)| {
+                            *current_key == key
+                                && if *global {
+                                    current_value.global.is_some()
+                                } else {
+                                    current_value.local.is_some()
+                                }
+                        });
+                        if is_set {
+                            removed.push(key.to_string());
+                        }
                         commands.push((git_args(["config", scope, "--unset", key]), true));
                     } else {
                         commands.push((
@@ -2725,7 +2807,7 @@ impl RepositorySettingsModal {
                 }
             }
         }
-        Ok((commands, fetch_remote))
+        Ok((commands, fetch_remote, removed))
     }
 
     fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2740,7 +2822,7 @@ impl RepositorySettingsModal {
                 return;
             }
         };
-        let (commands, fetch_remote) = match self.form_commands(cx) {
+        let (commands, fetch_remote, removed) = match self.form_commands(cx) {
             Ok(commands) => commands,
             Err(message) => {
                 self.form_error = Some(message);
@@ -2748,6 +2830,39 @@ impl RepositorySettingsModal {
                 return;
             }
         };
+        if removed.is_empty() {
+            self.run_save(runner, commands, fetch_remote, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &t!("Remove {settings}?", settings = removed.join(", ")),
+            Some(t!("Empty fields remove these settings from the git config.").as_str()),
+            &[
+                PromptButton::new(t!("Remove")),
+                PromptButton::cancel(t!("Cancel")),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() == Some(0) {
+                this.update_in(cx, |this, window, cx| {
+                    this.run_save(runner, commands, fetch_remote, window, cx)
+                })
+                .log_err();
+            }
+        })
+        .detach();
+    }
+
+    fn run_save(
+        &mut self,
+        runner: GitRunner,
+        commands: Vec<(Vec<String>, bool)>,
+        fetch_remote: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let task = runner.run_sequence(commands, cx);
         self.saving = true;
         self.form_error = None;
@@ -2820,13 +2935,117 @@ impl RepositorySettingsModal {
     }
 
     fn prune_remote(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.actions.run_git(
-            "remote prune",
-            vec!["remote".into(), "prune".into(), name.clone()],
-            Some(t!("Pruned the deleted branches of {remote}", remote = name)),
+        let actions = self.actions.clone();
+        self.actions.confirm(
+            t!("Prune {remote}?", remote = name),
+            Some(t!(
+                "The remote branches that were deleted on {remote} are removed from this repository.",
+                remote = name
+            )),
+            t!("Prune"),
+            move |window, cx| {
+                actions.run_git(
+                    "remote prune",
+                    vec!["remote".into(), "prune".into(), name.clone()],
+                    Some(t!("Pruned the deleted branches of {remote}", remote = name)),
+                    window,
+                    cx,
+                );
+            },
             window,
             cx,
         );
+    }
+
+    fn update_view_options(
+        &mut self,
+        update: impl FnOnce(&mut GraphViewOptions),
+        cx: &mut Context<Self>,
+    ) {
+        self.actions
+            .graph
+            .update(cx, |graph, cx| {
+                let mut options = graph.view_options();
+                update(&mut options);
+                graph.set_view_options(options, cx);
+            })
+            .log_err();
+        cx.notify();
+    }
+
+    fn render_view_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let options = self
+            .actions
+            .graph
+            .upgrade()
+            .map(|graph| graph.read(cx).view_options())
+            .unwrap_or_default();
+        let mut option = |id: &'static str,
+                          label: SharedString,
+                          description: Option<SharedString>,
+                          checked: bool,
+                          update: fn(&mut GraphViewOptions, bool)| {
+            v_flex()
+                .child(
+                    Checkbox::new(id, ToggleState::from(checked))
+                        .label(label)
+                        .on_click(cx.listener(move |this, state: &ToggleState, _, cx| {
+                            let checked = state.selected();
+                            this.update_view_options(|options| update(options, checked), cx);
+                        })),
+                )
+                .when_some(description, |this, description| {
+                    this.child(
+                        div().pl_6().child(
+                            Label::new(description)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                    )
+                })
+        };
+        let body = v_flex()
+            .gap_1()
+            .child(option(
+                "git-settings-show-stashes",
+                t!("Show Stashes"),
+                None,
+                options.show_stashes,
+                |options, checked| options.show_stashes = checked,
+            ))
+            .child(option(
+                "git-settings-show-tags",
+                t!("Show Tags"),
+                None,
+                options.show_tags,
+                |options, checked| options.show_tags = checked,
+            ))
+            .child(option(
+                "git-settings-show-remote-branches",
+                t!("Show Remote Branches"),
+                None,
+                !options.hide_remote_branches,
+                |options, checked| options.hide_remote_branches = !checked,
+            ))
+            .child(option(
+                "git-settings-include-reflog-commits",
+                t!("Include commits only mentioned by reflogs"),
+                Some(t!(
+                    "Such as commits left behind by a reset or a rebase. Only applies when showing all branches."
+                )),
+                options.include_reflog_commits,
+                |options, checked| options.include_reflog_commits = checked,
+            ))
+            .child(option(
+                "git-settings-first-parent-only",
+                t!("Only follow the first parent of commits"),
+                Some(t!(
+                    "Hides the commits that only join the history through a merge."
+                )),
+                options.first_parent_only,
+                |options, checked| options.first_parent_only = checked,
+            ));
+        render_settings_section(t!("General"), div(), body, cx)
     }
 
     fn render_user_details(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3186,6 +3405,7 @@ impl Render for RepositorySettingsModal {
                     .id("git-repository-settings-content")
                     .max_h(window.viewport_size().height * 0.7)
                     .overflow_y_scroll()
+                    .child(self.render_view_options(cx))
                     .child(self.render_user_details(cx))
                     .child(self.render_remotes(cx))
                     .when_some(self.load_error.clone(), |this, error| {
@@ -3238,6 +3458,16 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_reflog_commits_with_their_parents() {
+        let child = "0123456789abcdef0123456789abcdef01234567";
+        let parent = "89abcdef0123456789abcdef0123456789abcdef";
+        let commits = parse_commit_parents(&format!("{child} {parent}\n{parent}\nnot a commit\n"));
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].parents.len(), 1);
+        assert!(commits[1].parents.is_empty());
     }
 
     #[test]

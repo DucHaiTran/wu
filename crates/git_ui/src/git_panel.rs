@@ -4391,34 +4391,43 @@ impl GitPanel {
                 .update(&mut cx, |repo, _| repo.check_for_pushed_commits())
                 .await??;
 
-            if pushed_to.is_empty() {
-                Ok(true)
+            #[derive(strum::EnumIter)]
+            enum CancelUncommit {
+                Uncommit,
+                Cancel,
+            }
+            impl PromptChoice for CancelUncommit {
+                fn buttons() -> Vec<PromptButton> {
+                    vec![
+                        PromptButton::new(t!("Uncommit")),
+                        PromptButton::cancel(t!("Cancel")),
+                    ]
+                }
+            }
+            // Uncommitting by accident is easy to miss, so it is always confirmed.
+            let (message, detail) = if pushed_to.is_empty() {
+                (
+                    t!("Uncommit the last commit?"),
+                    t!(
+                        "Its changes go back to the staged changes, and its message to the commit message box."
+                    ),
+                )
             } else {
-                #[derive(strum::EnumIter)]
-                enum CancelUncommit {
-                    Uncommit,
-                    Cancel,
-                }
-                impl PromptChoice for CancelUncommit {
-                    fn buttons() -> Vec<PromptButton> {
-                        vec![
-                            PromptButton::new(t!("Uncommit")),
-                            PromptButton::cancel(t!("Cancel")),
-                        ]
-                    }
-                }
-                let detail = t!(
-                    "This commit was already pushed to {remotes}.",
-                    remotes = pushed_to.into_iter().join(", ")
-                );
-                let result = cx
-                    .update(|window, cx| prompt(&t!("Are you sure?"), Some(&detail), window, cx))?
-                    .await?;
+                (
+                    t!("Are you sure?"),
+                    t!(
+                        "This commit was already pushed to {remotes}.",
+                        remotes = pushed_to.into_iter().join(", ")
+                    ),
+                )
+            };
+            let result = cx
+                .update(|window, cx| prompt(&message, Some(&detail), window, cx))?
+                .await?;
 
-                match result {
-                    CancelUncommit::Cancel => Ok(false),
-                    CancelUncommit::Uncommit => Ok(true),
-                }
+            match result {
+                CancelUncommit::Cancel => Ok(false),
+                CancelUncommit::Uncommit => Ok(true),
             }
         }
     }

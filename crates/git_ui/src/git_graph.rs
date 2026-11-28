@@ -5,12 +5,13 @@ use crate::{
     commit_view::CommitView,
     git_graph_actions::{
         CommitMenuTarget, GitRunner, GraphActions, add_commit_actions, add_ref_actions,
-        classify_ref, is_remote_decoration, load_commit_authors, open_repository_settings,
-        stash_context_menu, stash_name, uncommitted_changes_context_menu,
+        classify_ref, is_remote_decoration, load_commit_authors, load_reflog_commits,
+        open_repository_settings, stash_context_menu, stash_name, uncommitted_changes_context_menu,
     },
     git_status_icon,
 };
 use collections::{BTreeMap, HashMap, HashSet, IndexSet};
+use db::kvp::KeyValueStore;
 use editor::Editor;
 use file_icons::FileIcons;
 use git::{
@@ -80,6 +81,8 @@ const FOCUSED_BRANCH_LINE_WIDTH: Pixels = px(3.5);
 // Lines are painted in ascending layer order, so the focused branch's lines go on top of the others.
 const FOCUSED_BRANCH_LINE_LAYER: usize = usize::MAX / 2;
 const FLASH_DURATION: Duration = Duration::from_millis(2000);
+const GIT_GRAPH_TAB_ICON: &str = "icon_themes/wu/git_graph.svg";
+const VIEW_OPTIONS_NAMESPACE: &str = "git_graph_view_options";
 const LANE_WIDTH: Pixels = px(16.0);
 pub(crate) const LEFT_PADDING: Pixels = px(12.0);
 pub(crate) const LINE_WIDTH: Pixels = px(1.5);
@@ -225,10 +228,16 @@ struct ChangedFileEntry {
     file_name: SharedString,
     dir_path: SharedString,
     repo_path: RepoPath,
+    /// Lines added and removed, unknown until the diff is measured and for binary files.
+    line_counts: Option<(usize, usize)>,
 }
 
 impl ChangedFileEntry {
-    fn from_commit_file(file: &CommitFile, _cx: &App) -> Self {
+    fn from_commit_file(
+        file: &CommitFile,
+        line_counts: &HashMap<RepoPath, (usize, usize)>,
+        _cx: &App,
+    ) -> Self {
         let file_name: SharedString = file
             .path
             .file_name()
@@ -258,6 +267,21 @@ impl ChangedFileEntry {
             file_name,
             dir_path,
             repo_path: file.path.clone(),
+            line_counts: line_counts.get(&file.path).copied(),
+        }
+    }
+
+    fn name_color(&self) -> Color {
+        match self.status {
+            FileStatus::Tracked(TrackedStatus {
+                index_status: StatusCode::Added,
+                ..
+            }) => Color::Created,
+            FileStatus::Tracked(TrackedStatus {
+                index_status: StatusCode::Deleted,
+                ..
+            }) => Color::Deleted,
+            _ => Color::Modified,
         }
     }
 
@@ -301,6 +325,7 @@ impl ChangedFileEntry {
             .child(
                 Label::new(file_name.clone())
                     .size(LabelSize::Small)
+                    .color(self.name_color())
                     .truncate(),
             )
             .when_some(directory_label, |this, directory_label| {
@@ -309,6 +334,26 @@ impl ChangedFileEntry {
                         .size(LabelSize::Small)
                         .color(Color::Muted)
                         .truncate_start(),
+                )
+            })
+            .when_some(self.line_counts, |this, (added, removed)| {
+                this.child(
+                    h_flex()
+                        .flex_none()
+                        .gap_0p5()
+                        .child(Label::new("(").size(LabelSize::Small).color(Color::Muted))
+                        .child(
+                            Label::new(format!("+{added}"))
+                                .size(LabelSize::Small)
+                                .color(Color::Created),
+                        )
+                        .child(Label::new("|").size(LabelSize::Small).color(Color::Muted))
+                        .child(
+                            Label::new(format!("-{removed}"))
+                                .size(LabelSize::Small)
+                                .color(Color::Deleted),
+                        )
+                        .child(Label::new(")").size(LabelSize::Small).color(Color::Muted)),
                 )
             })
             .tooltip({
@@ -620,19 +665,51 @@ actions!(
 
 struct GitGraphNavigationMessage;
 
-/// What the graph shows, beyond the commits of every branch.
+/// Narrows the graph to some branches or authors for a while.
 #[derive(Clone, Default)]
 struct GraphFilter {
     /// Shows only the history of these branches; empty shows every branch.
     branches: BTreeSet<SharedString>,
     /// Shows only these authors' commits; empty shows everyone's.
     authors: BTreeSet<SharedString>,
-    hide_remote_branches: bool,
 }
 
 impl GraphFilter {
     fn is_active(&self) -> bool {
-        !self.branches.is_empty() || !self.authors.is_empty() || self.hide_remote_branches
+        !self.branches.is_empty() || !self.authors.is_empty()
+    }
+}
+
+/// How a repository's graph is shown, remembered for each repository.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct GraphViewOptions {
+    pub(crate) show_stashes: bool,
+    pub(crate) show_tags: bool,
+    pub(crate) hide_remote_branches: bool,
+    pub(crate) include_reflog_commits: bool,
+    pub(crate) first_parent_only: bool,
+}
+
+impl Default for GraphViewOptions {
+    fn default() -> Self {
+        Self {
+            show_stashes: true,
+            show_tags: true,
+            hide_remote_branches: false,
+            include_reflog_commits: false,
+            first_parent_only: false,
+        }
+    }
+}
+
+impl GraphViewOptions {
+    /// Whether the graph is laid out from every loaded commit at once rather than as commits load.
+    fn needs_whole_history(&self) -> bool {
+        !self.show_tags
+            || self.hide_remote_branches
+            || self.include_reflog_commits
+            || self.first_parent_only
     }
 }
 
@@ -1842,20 +1919,26 @@ pub(crate) fn paint_commit_lines<'a>(
     }
 }
 
-fn compute_diff_stats(diff: &CommitDiff) -> (usize, usize) {
-    diff.files.iter().fold((0, 0), |(added, removed), file| {
-        let old_text = file.old_text.as_deref().unwrap_or("");
-        let new_text = file.new_text.as_deref().unwrap_or("");
-        let hunks = line_diff(old_text, new_text);
-        hunks
-            .iter()
-            .fold((added, removed), |(a, r), (old_range, new_range)| {
-                (
-                    a + (new_range.end - new_range.start) as usize,
-                    r + (old_range.end - old_range.start) as usize,
-                )
-            })
-    })
+/// Lines added and removed in each text file of a commit.
+fn compute_file_line_counts(diff: &CommitDiff) -> HashMap<RepoPath, (usize, usize)> {
+    diff.files
+        .iter()
+        .filter(|file| !file.is_binary)
+        .map(|file| {
+            let old_text = file.old_text.as_deref().unwrap_or("");
+            let new_text = file.new_text.as_deref().unwrap_or("");
+            let counts = line_diff(old_text, new_text).iter().fold(
+                (0, 0),
+                |(added, removed), (old_range, new_range)| {
+                    (
+                        added + (new_range.end - new_range.start) as usize,
+                        removed + (old_range.end - old_range.start) as usize,
+                    )
+                },
+            );
+            (file.path.clone(), counts)
+        })
+        .collect()
 }
 
 struct GitGraphContextMenu {
@@ -1890,6 +1973,7 @@ pub struct GitGraph {
     log_order: LogOrder,
     selected_commit_diff: Option<CommitDiff>,
     selected_commit_diff_stats: Option<(usize, usize)>,
+    selected_commit_line_counts: Rc<HashMap<RepoPath, (usize, usize)>>,
     _commit_diff_task: Option<Task<()>>,
     selected_commit_message: Option<DetailPanelCommitMessage>,
     _selected_commit_message_task: Option<Task<()>>,
@@ -1912,6 +1996,10 @@ pub struct GitGraph {
     copied_commit: Option<Oid>,
     _copied_commit_task: Option<Task<()>>,
     filter: GraphFilter,
+    view_options: GraphViewOptions,
+    /// The commits only reflogs mention, loaded while they are shown.
+    reflog_commits: Option<Vec<Arc<InitialGraphCommitData>>>,
+    _reflog_task: Option<Task<()>>,
     /// Every commit's author, loaded the first time the author filter is needed.
     commit_authors: Option<Rc<HashMap<Oid, SharedString>>>,
     author_names: Vec<SharedString>,
@@ -2162,6 +2250,7 @@ impl GitGraph {
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
             selected_commit_diff_stats: None,
+            selected_commit_line_counts: Rc::default(),
             selected_commit_message: None,
             _selected_commit_message_task: None,
             log_source,
@@ -2181,6 +2270,9 @@ impl GitGraph {
             copied_commit: None,
             _copied_commit_task: None,
             filter: GraphFilter::default(),
+            view_options: GraphViewOptions::default(),
+            reflog_commits: None,
+            _reflog_task: None,
             commit_authors: None,
             author_names: Vec::new(),
             authors_error: None,
@@ -2190,6 +2282,7 @@ impl GitGraph {
             has_uncommitted_changes: false,
         };
 
+        this.load_view_options(cx);
         this.fetch_initial_graph_data(cx);
         this.resolve_stashes(cx);
         this
@@ -2207,7 +2300,7 @@ impl GitGraph {
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
-                        if self.filter.is_active() {
+                        if self.needs_whole_history() {
                             self.rebuild_graph(cx);
                         }
                         if let Some(pending_row) = self
@@ -2231,7 +2324,7 @@ impl GitGraph {
                     }
                     GitGraphEvent::CountUpdated(commit_count) => {
                         // Filters look at whole histories, so they need every commit loaded so far.
-                        let is_loading = if self.filter.is_active() {
+                        let is_loading = if self.needs_whole_history() {
                             self.rebuild_graph(cx).1
                         } else {
                             let old_count = self.graph_data.source_commit_count;
@@ -2272,6 +2365,10 @@ impl GitGraph {
                 if repository.read(cx).scan_id > 1 {
                     self.pending_select_sha = None;
                     self.invalidate_state(cx);
+                    // Moving HEAD or a branch leaves commits behind in the reflogs.
+                    if self.view_options.include_reflog_commits {
+                        self.load_reflog_commits(cx);
+                    }
                 }
             }
             RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
@@ -2343,9 +2440,14 @@ impl GitGraph {
         commits: Vec<Arc<InitialGraphCommitData>>,
         repository: &Repository,
     ) -> Vec<Arc<InitialGraphCommitData>> {
-        if !self.filter.is_active() || self.log_source != LogSource::All {
+        if self.log_source != LogSource::All {
             return commits;
         }
+        let (commits, reflog_shas) = self.with_reflog_commits(commits);
+        if !self.needs_whole_history() {
+            return commits;
+        }
+        let options = self.view_options;
         let remote_names = repository
             .branch_list
             .iter()
@@ -2358,21 +2460,42 @@ impl GitGraph {
             .map(|(row, commit)| (commit.sha, row))
             .collect::<HashMap<_, _>>();
 
+        let is_hidden_decoration = |decoration: &str| {
+            (options.hide_remote_branches && is_remote_decoration(decoration, &remote_names))
+                || (!options.show_tags && decoration.starts_with("tag: "))
+        };
+        // `--first-parent` only follows a merge's first parent.
+        let followed_parents = |commit: &InitialGraphCommitData| -> SmallVec<[Oid; 1]> {
+            if options.first_parent_only {
+                commit.parents.iter().take(1).copied().collect()
+            } else {
+                commit.parents.clone()
+            }
+        };
+
         let mut visible = vec![true; commits.len()];
-        if !self.filter.branches.is_empty() || self.filter.hide_remote_branches {
+        if !self.filter.branches.is_empty()
+            || options.hide_remote_branches
+            || !options.show_tags
+            || options.first_parent_only
+        {
             visible = vec![false; commits.len()];
             let mut pending = commits
                 .iter()
                 .enumerate()
                 .filter(|(_, commit)| {
-                    commit.ref_names.iter().any(|decoration| {
-                        if self.filter.branches.is_empty() {
-                            !is_remote_decoration(decoration, &remote_names)
-                        } else {
+                    if self.filter.branches.is_empty() {
+                        reflog_shas.contains(&commit.sha)
+                            || commit
+                                .ref_names
+                                .iter()
+                                .any(|decoration| !is_hidden_decoration(decoration))
+                    } else {
+                        commit.ref_names.iter().any(|decoration| {
                             Self::ref_name_from_decoration(decoration)
                                 .is_some_and(|name| self.filter.branches.contains(&name))
-                        }
-                    })
+                        })
+                    }
                 })
                 .map(|(row, _)| row)
                 .collect::<Vec<_>>();
@@ -2386,8 +2509,7 @@ impl GitGraph {
                 *is_visible = true;
                 if let Some(commit) = commits.get(row) {
                     pending.extend(
-                        commit
-                            .parents
+                        followed_parents(commit)
                             .iter()
                             .filter_map(|parent| row_of.get(parent).copied()),
                     );
@@ -2422,9 +2544,9 @@ impl GitGraph {
                 let mut ancestors: SmallVec<[Oid; 1]> = SmallVec::new();
                 let parents = commits
                     .get(row)
-                    .map(|commit| &commit.parents[..])
-                    .unwrap_or(&[]);
-                for parent in parents {
+                    .map(|commit| followed_parents(commit))
+                    .unwrap_or_default();
+                for parent in &parents {
                     let Some(&parent_row) = row_of.get(parent) else {
                         continue;
                     };
@@ -2456,18 +2578,14 @@ impl GitGraph {
                 let parents = if authors.is_some() {
                     closest_kept_ancestors.get(row).cloned().unwrap_or_default()
                 } else {
-                    commit.parents.clone()
+                    followed_parents(commit)
                 };
-                let ref_names = if self.filter.hide_remote_branches {
-                    commit
-                        .ref_names
-                        .iter()
-                        .filter(|decoration| !is_remote_decoration(decoration, &remote_names))
-                        .cloned()
-                        .collect()
-                } else {
-                    commit.ref_names.clone()
-                };
+                let ref_names = commit
+                    .ref_names
+                    .iter()
+                    .filter(|decoration| !is_hidden_decoration(decoration))
+                    .cloned()
+                    .collect::<Vec<_>>();
                 if parents == commit.parents && ref_names.len() == commit.ref_names.len() {
                     commit.clone()
                 } else {
@@ -2502,7 +2620,12 @@ impl GitGraph {
                 ref_names: Vec::new(),
             }));
         }
-        for stash in &self.stashes {
+        let stashes = if self.view_options.show_stashes {
+            &self.stashes[..]
+        } else {
+            &[]
+        };
+        for stash in stashes {
             if shown.contains(&stash.base) {
                 rows.stashes_by_base
                     .entry(stash.base)
@@ -2669,6 +2792,9 @@ impl GitGraph {
         } else {
             self.load_authors(cx);
         }
+        if self.view_options.include_reflog_commits {
+            self.load_reflog_commits(cx);
+        }
         self.resolve_stashes(cx);
         self.invalidate_state(cx);
     }
@@ -2710,8 +2836,159 @@ impl GitGraph {
     }
 
     fn set_hide_remote_branches(&mut self, hide: bool, cx: &mut Context<Self>) {
-        self.filter.hide_remote_branches = hide;
+        let mut options = self.view_options;
+        options.hide_remote_branches = hide;
+        self.set_view_options(options, cx);
+    }
+
+    fn needs_whole_history(&self) -> bool {
+        self.filter.is_active() || self.view_options.needs_whole_history()
+    }
+
+    pub(crate) fn view_options(&self) -> GraphViewOptions {
+        self.view_options
+    }
+
+    pub(crate) fn set_view_options(&mut self, options: GraphViewOptions, cx: &mut Context<Self>) {
+        if options == self.view_options {
+            return;
+        }
+        let shows_reflog_commits =
+            options.include_reflog_commits && !self.view_options.include_reflog_commits;
+        self.view_options = options;
+        self.save_view_options(cx);
+        if shows_reflog_commits {
+            self.load_reflog_commits(cx);
+        }
         self.apply_filter(cx);
+    }
+
+    /// View options are remembered by the repository's folder.
+    fn view_options_key(&self, cx: &App) -> Option<String> {
+        let repository = self.get_repository(cx)?;
+        Some(
+            repository
+                .read(cx)
+                .work_directory_abs_path
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn load_view_options(&mut self, cx: &mut Context<Self>) {
+        self.view_options = self
+            .view_options_key(cx)
+            .and_then(|key| {
+                KeyValueStore::global(cx)
+                    .scoped(VIEW_OPTIONS_NAMESPACE)
+                    .read(&key)
+                    .log_err()
+                    .flatten()
+            })
+            .and_then(|json| serde_json::from_str(&json).log_err())
+            .unwrap_or_default();
+        self.reflog_commits = None;
+        if self.view_options.include_reflog_commits {
+            self.load_reflog_commits(cx);
+        }
+    }
+
+    fn save_view_options(&self, cx: &App) {
+        let Some(key) = self.view_options_key(cx) else {
+            return;
+        };
+        let Some(value) = serde_json::to_string(&self.view_options).log_err() else {
+            return;
+        };
+        let db = KeyValueStore::global(cx);
+        db::write_and_log(cx, move || async move {
+            db.scoped(VIEW_OPTIONS_NAMESPACE).write(key, value).await
+        });
+    }
+
+    fn load_reflog_commits(&mut self, cx: &mut Context<Self>) {
+        let runner = match self.git_runner(cx) {
+            Ok(runner) => runner,
+            Err(message) => {
+                log::error!("couldn't list the commits only reflogs mention: {message}");
+                return;
+            }
+        };
+        let task = load_reflog_commits(&runner, cx);
+        self._reflog_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(commits) => {
+                        this.reflog_commits = Some(commits);
+                        if this.view_options.include_reflog_commits {
+                            this.rebuild_graph(cx);
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("couldn't list the commits only reflogs mention: {error:#}")
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
+    /// Adds the commits only reflogs mention. They go right before the first logged commit that
+    /// is a parent of one of them: logged commits never descend from them, so every commit still
+    /// comes before its parents. Returns the added commits too.
+    fn with_reflog_commits(
+        &self,
+        commits: Vec<Arc<InitialGraphCommitData>>,
+    ) -> (Vec<Arc<InitialGraphCommitData>>, HashSet<Oid>) {
+        let Some(reflog_commits) = self
+            .reflog_commits
+            .as_ref()
+            .filter(|_| self.view_options.include_reflog_commits)
+        else {
+            return (commits, HashSet::default());
+        };
+        let logged = commits
+            .iter()
+            .map(|commit| commit.sha)
+            .collect::<HashSet<_>>();
+        // The stash's reflog lists each stash with the commits holding its index and untracked
+        // files, which the stash rows already stand for.
+        let stash_shas = self
+            .stashes
+            .iter()
+            .map(|stash| stash.oid)
+            .collect::<HashSet<_>>();
+        let mut stash_parts = HashSet::default();
+        for commit in reflog_commits {
+            if stash_shas.contains(&commit.sha) {
+                stash_parts.insert(commit.sha);
+                stash_parts.extend(commit.parents.iter().skip(1).copied());
+            }
+        }
+        let added = reflog_commits
+            .iter()
+            .filter(|commit| !logged.contains(&commit.sha) && !stash_parts.contains(&commit.sha))
+            .cloned()
+            .collect::<Vec<_>>();
+        if added.is_empty() {
+            return (commits, HashSet::default());
+        }
+        let added_parents = added
+            .iter()
+            .flat_map(|commit| commit.parents.iter().copied())
+            .collect::<HashSet<_>>();
+        let position = commits
+            .iter()
+            .position(|commit| added_parents.contains(&commit.sha))
+            .unwrap_or(commits.len());
+        let added_shas = added.iter().map(|commit| commit.sha).collect();
+        let mut merged = Vec::with_capacity(commits.len() + added.len());
+        merged.extend(commits.iter().take(position).cloned());
+        merged.extend(added);
+        merged.extend(commits.iter().skip(position).cloned());
+        (merged, added_shas)
     }
 
     /// The local and remote branch names, for the branch filter.
@@ -3017,6 +3294,7 @@ impl GitGraph {
         self.selected_entry_idx = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self.selected_commit_line_counts = Rc::default();
         self.changed_files_expanded_dirs.clear();
         cx.emit(ItemEvent::Edit);
         cx.notify();
@@ -3228,6 +3506,7 @@ impl GitGraph {
         self.selected_entry_idx = Some(idx);
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self.selected_commit_line_counts = Rc::default();
         self.changed_files_expanded_dirs.clear();
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
@@ -3262,9 +3541,16 @@ impl GitGraph {
         self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
             if let Ok(Ok(diff)) = diff_receiver.await {
                 this.update(cx, |this, cx| {
-                    let stats = compute_diff_stats(&diff);
+                    let line_counts = compute_file_line_counts(&diff);
+                    let stats = line_counts.values().fold(
+                        (0, 0),
+                        |(added, removed), (file_added, file_removed)| {
+                            (added + file_added, removed + file_removed)
+                        },
+                    );
                     this.selected_commit_diff = Some(diff);
                     this.selected_commit_diff_stats = Some(stats);
+                    this.selected_commit_line_counts = Rc::new(line_counts);
                     cx.notify();
                 })
                 .ok();
@@ -3394,6 +3680,7 @@ impl GitGraph {
             self.repo_id = repo_id;
             // Branches, authors and stashes belong to the previous repository.
             self.filter = GraphFilter::default();
+            self.load_view_options(cx);
             self.commit_authors = None;
             self.author_names.clear();
             self._authors_task = None;
@@ -4268,7 +4555,7 @@ impl GitGraph {
                                 (
                                     graph.filter.branches.clone(),
                                     graph.branch_names(cx),
-                                    graph.filter.hide_remote_branches,
+                                    graph.view_options.hide_remote_branches,
                                 )
                             };
                             menu = menu.toggleable_entry(
@@ -4406,7 +4693,7 @@ impl GitGraph {
             .child(
                 Checkbox::new(
                     "git-graph-show-remote-branches",
-                    ToggleState::from(!self.filter.hide_remote_branches),
+                    ToggleState::from(!self.view_options.hide_remote_branches),
                 )
                 .label(t!("Show Remote Branches"))
                 .label_size(LabelSize::Small)
@@ -4564,7 +4851,13 @@ impl GitGraph {
                 }
                 files
                     .into_iter()
-                    .map(|file| ChangedFileEntry::from_commit_file(file, cx))
+                    .map(|file| {
+                        ChangedFileEntry::from_commit_file(
+                            file,
+                            &self.selected_commit_line_counts,
+                            cx,
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -4619,6 +4912,7 @@ impl GitGraph {
                                     this.selected_entry_idx = None;
                                     this.selected_commit_diff = None;
                                     this.selected_commit_diff_stats = None;
+                                    this.selected_commit_line_counts = Rc::default();
                                     this.selected_commit_message = None;
                                     this._selected_commit_message_task = None;
                                     this.changed_files_expanded_dirs.clear();
@@ -5845,7 +6139,8 @@ impl Item for GitGraph {
     type Event = ItemEvent;
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::GitGraph))
+        // Icons under `icon_themes/` keep their own colors instead of taking the tab's text color.
+        Some(Icon::from_path(GIT_GRAPH_TAB_ICON))
     }
 
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
