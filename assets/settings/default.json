@@ -1142,8 +1142,8 @@
     // Default action when clicking a changed file in the Git panel.
     //
     // Choices: project_diff, file_diff, view_file
-    // Default: project_diff
-    "entry_primary_click_action": "project_diff",
+    // Default: file_diff
+    "entry_primary_click_action": "file_diff",
     // How commits are shown in the Git panel's History tab.
     //
     // Choices: detailed, graph
