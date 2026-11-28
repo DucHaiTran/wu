@@ -88,8 +88,7 @@ use time::OffsetDateTime;
 use ui::{
     ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, Divider, DocumentationSide,
     ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
-    ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, Tooltip, WithScrollbar,
-    prelude::*,
+    ProjectEmptyState, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar, prelude::*,
 };
 use util::paths::PathStyle;
 #[cfg(test)]
@@ -2781,7 +2780,12 @@ impl GitPanel {
         self.open_selected_solo_diff(false, window, cx);
     }
 
-    fn open_selected_solo_diff(&mut self, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_selected_solo_diff(
+        &mut self,
+        preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         maybe!({
             let entry = self
                 .entries
@@ -2798,7 +2802,7 @@ impl GitPanel {
                 window,
                 cx,
             )
-                .detach_and_notify_err(self.workspace.clone(), window, cx);
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
 
             Some(())
         });
@@ -7034,7 +7038,9 @@ impl GitPanel {
                     .rounded_sm()
                     .bg(accent)
                     .when(!enabled, |this| this.opacity(0.5))
-                    .when(enabled, |this| this.hover(move |style| style.bg(accent.opacity(0.85))))
+                    .when(enabled, |this| {
+                        this.hover(move |style| style.bg(accent.opacity(0.85)))
+                    })
                     .child(
                         div().flex_1().min_w_0().child(
                             ButtonLike::new_rounded_left(format!("split-button-left-{}", title))
@@ -7090,13 +7096,13 @@ impl GitPanel {
                     )
                     .child(div().w_px().h_4().bg(gpui::white().opacity(0.3)))
                     .child(
-                        div().text_color(gpui::white()).child(
-                            self.render_git_commit_menu(
+                        div()
+                            .text_color(gpui::white())
+                            .child(self.render_git_commit_menu(
                                 ElementId::Name(format!("split-button-right-{}", title).into()),
                                 Some(commit_tooltip_focus_handle),
                                 cx,
-                            ),
-                        ),
+                            )),
                     ),
             )
     }
@@ -7907,6 +7913,7 @@ impl GitPanel {
             self.focus_handle.clone(),
             Some(repository.downgrade()),
             self.workspace.clone(),
+            None,
             window,
             cx,
         );
@@ -9371,9 +9378,11 @@ impl GitPanel {
 
     fn section_entry_count(&self, header_ix: usize) -> usize {
         match self.entries.get(header_ix) {
-            Some(GitListEntry::Header(header)) => {
-                self.section_counts.get(&header.header).copied().unwrap_or(0)
-            }
+            Some(GitListEntry::Header(header)) => self
+                .section_counts
+                .get(&header.header)
+                .copied()
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -9577,7 +9586,9 @@ impl GitPanel {
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
                         .visible_on_hover(row_group)
-                        .tooltip(move |_window, cx| Tooltip::for_action(label.clone(), &ToggleStaged, cx))
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action(label.clone(), &ToggleStaged, cx)
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.toggle_staged_for_entry(&list_entry, stage_intent, window, cx);
@@ -9587,7 +9598,12 @@ impl GitPanel {
             .into_any_element()
     }
 
-    fn open_repo_path(&mut self, repo_path: &RepoPath, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_repo_path(
+        &mut self,
+        repo_path: &RepoPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project_path) = self
             .active_repository
             .as_ref()

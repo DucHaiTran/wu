@@ -46,6 +46,7 @@ picker.workspace = true
 project.workspace = true
 rand.workspace = true
 release_channel.workspace = true
+remote.workspace = true
 remote_connection.workspace = true
 schemars.workspace = true
 serde.workspace = true

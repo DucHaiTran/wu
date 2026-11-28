@@ -48,6 +48,7 @@ pub mod commit_view;
 mod conflict_view;
 mod diff_multibuffer;
 pub mod git_graph;
+mod git_graph_actions;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;

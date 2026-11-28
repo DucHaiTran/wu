@@ -7398,6 +7398,13 @@ impl Repository {
         self.initial_graph_data.get(&(log_source, log_order))
     }
 
+    /// Drops the loaded commit graphs so the next request reads them from git again. Changes such
+    /// as a new tag or a removed remote don't move HEAD or the branch list, so they wouldn't
+    /// refresh the graphs on their own.
+    pub fn reload_graph_data(&mut self) {
+        self.initial_graph_data.clear();
+    }
+
     pub fn search_commits(
         &mut self,
         log_source: LogSource,

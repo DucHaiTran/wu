@@ -19,6 +19,26 @@
     "name": "聚焦到搜索框",
     "description": "将焦点移到搜索框。"
   },
+  "git_graph::GoToCurrentCommit": {
+    "name": "转到当前提交",
+    "description": "滚动到已检出的提交。"
+  },
+  "git_graph::GoToNewerCommit": {
+    "name": "转到较新的提交",
+    "description": "沿聚焦提交所在的分支转到较新的提交。"
+  },
+  "git_graph::GoToNewerForkPoint": {
+    "name": "转到较新的分叉点",
+    "description": "转到已检出分支上离当前提交更近的下一个分叉点。"
+  },
+  "git_graph::GoToOlderCommit": {
+    "name": "转到较旧的提交",
+    "description": "沿聚焦提交所在的分支转到较旧的提交（第一个父提交）。"
+  },
+  "git_graph::GoToOlderForkPoint": {
+    "name": "转到较旧的分叉点",
+    "description": "转到已检出分支上更早的下一个分叉点。"
+  },
   "git_graph::Open": {
     "name": "打开",
     "description": "打开 Git 图谱标签页。"

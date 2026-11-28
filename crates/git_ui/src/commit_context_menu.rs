@@ -41,6 +41,7 @@ pub(crate) fn commit_context_menu(
     focus_handle: FocusHandle,
     repository: Option<WeakEntity<Repository>>,
     workspace: WeakEntity<Workspace>,
+    graph_actions: Option<Box<dyn FnOnce(ContextMenu) -> ContextMenu>>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ContextMenu> {
@@ -78,23 +79,26 @@ pub(crate) fn commit_context_menu(
                     );
                 }
             })
-            .when_some(
-                repository
-                    .clone()
-                    .filter(|_| source == CommitContextMenuSource::GitGraph),
-                |menu, repository| {
-                    let workspace = workspace.clone();
-                    menu.entry(t!("Cherry-pick"), None, move |_window, cx| {
-                        crate::merge_into_current_branch(
-                            crate::MergeSource::Commit(sha),
-                            repository.clone(),
-                            workspace.clone(),
-                            cx,
-                        );
-                    })
-                    .separator()
-                },
-            )
+            .map(|menu| match graph_actions {
+                Some(add_graph_actions) => add_graph_actions(menu.separator()).separator(),
+                None => menu.when_some(
+                    repository
+                        .clone()
+                        .filter(|_| source == CommitContextMenuSource::GitGraph),
+                    |menu, repository| {
+                        let workspace = workspace.clone();
+                        menu.entry(t!("Cherry-pick"), None, move |_window, cx| {
+                            crate::merge_into_current_branch(
+                                crate::MergeSource::Commit(sha),
+                                repository.clone(),
+                                workspace.clone(),
+                                cx,
+                            );
+                        })
+                        .separator()
+                    },
+                ),
+            })
             .entry(
                 t!("Copy SHA"),
                 Some(CopyCommitSha.boxed_clone()),

@@ -3,9 +3,14 @@ use crate::{
     commit_context_menu::{CommitContextMenuData, CommitContextMenuSource, commit_context_menu},
     commit_tooltip::CommitAvatar,
     commit_view::CommitView,
+    git_graph_actions::{
+        CommitMenuTarget, GitRunner, GraphActions, add_commit_actions, add_ref_actions,
+        classify_ref, is_remote_decoration, load_commit_authors, open_repository_settings,
+        stash_context_menu, stash_name, uncommitted_changes_context_menu,
+    },
     git_status_icon,
 };
-use collections::{BTreeMap, HashMap, IndexSet};
+use collections::{BTreeMap, HashMap, HashSet, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
 use git::{
@@ -39,6 +44,7 @@ use settings::{GitGraphDateFormat, Settings as _};
 use smallvec::{SmallVec, smallvec};
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -52,21 +58,28 @@ use wu_actions::{
 use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
-    Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, DiffStat, Divider,
-    HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem, ListItemSpacing,
-    RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
-    TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
-    prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
-    render_redistributable_columns_resize_handles, render_table_header, table_row::TableRow,
+    ButtonLike, Checkbox, Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, DiffStat,
+    Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem, ListItemSpacing,
+    PopoverMenu, RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
+    TableRenderContext, TableResizeBehavior, ToggleState, Tooltip, WithScrollbar,
+    bind_redistributable_columns, prelude::*, redistribute_hidden_fractions,
+    redistribute_hidden_widths, render_redistributable_columns_resize_handles, render_table_header,
+    table_row::TableRow,
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
     ItemNavHistory, ModalView, Workspace,
     item::{Item, ItemEvent, TabTooltipContent},
+    notifications::NotificationId,
 };
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(3.5);
+const FOCUSED_BRANCH_COMMIT_CIRCLE_RADIUS: Pixels = px(5.);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
+const FOCUSED_BRANCH_LINE_WIDTH: Pixels = px(3.5);
+// Lines are painted in ascending layer order, so the focused branch's lines go on top of the others.
+const FOCUSED_BRANCH_LINE_LAYER: usize = usize::MAX / 2;
+const FLASH_DURATION: Duration = Duration::from_millis(2000);
 const LANE_WIDTH: Pixels = px(16.0);
 pub(crate) const LEFT_PADDING: Pixels = px(12.0);
 pub(crate) const LINE_WIDTH: Pixels = px(1.5);
@@ -592,8 +605,63 @@ actions!(
         ScrollDown,
         /// Toggles the selected commit's changed files between flat and tree views.
         ToggleChangedFilesView,
+        /// Scrolls to the checked out commit.
+        GoToCurrentCommit,
+        /// Goes to the newer commit on the branch of the focused commit.
+        GoToNewerCommit,
+        /// Goes to the older commit (the first parent) on the branch of the focused commit.
+        GoToOlderCommit,
+        /// Goes to the next fork point of the checked out branch that is closer to the current commit.
+        GoToNewerForkPoint,
+        /// Goes to the next older fork point of the checked out branch.
+        GoToOlderForkPoint,
     ]
 );
+
+struct GitGraphNavigationMessage;
+
+/// What the graph shows, beyond the commits of every branch.
+#[derive(Clone, Default)]
+struct GraphFilter {
+    /// Shows only the history of these branches; empty shows every branch.
+    branches: BTreeSet<SharedString>,
+    /// Shows only these authors' commits; empty shows everyone's.
+    authors: BTreeSet<SharedString>,
+    hide_remote_branches: bool,
+}
+
+impl GraphFilter {
+    fn is_active(&self) -> bool {
+        !self.branches.is_empty() || !self.authors.is_empty() || self.hide_remote_branches
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct GraphStash {
+    index: usize,
+    oid: Oid,
+    /// The commit the stash was made on.
+    base: Oid,
+}
+
+#[derive(Clone, Copy)]
+enum RowKind {
+    Commit,
+    UncommittedChanges,
+    Stash { index: usize },
+}
+
+/// The uncommitted changes row has no commit, so it uses the all-zero SHA that no commit has.
+fn uncommitted_changes_oid() -> Option<Oid> {
+    Oid::from_bytes(&[0; 20]).ok()
+}
+
+/// The commits drawn on the same lane as the focused commit, mapped to their first parent.
+struct FocusedBranch {
+    commit: Oid,
+    graph_generation: usize,
+    first_parents: Rc<HashMap<Oid, Option<Oid>>>,
+}
 
 /// Opens the Git Graph Tab at a specific commit.
 #[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, gpui::Action)]
@@ -661,9 +729,7 @@ impl LaneState {
 
         match state {
             LaneState::Active {
-                #[cfg_attr(not(test), allow(unused_variables))]
                 parent,
-                #[cfg_attr(not(test), allow(unused_variables))]
                 child,
                 color,
                 starting_row,
@@ -675,9 +741,7 @@ impl LaneState {
                 let final_color = color.unwrap_or(parent_color);
 
                 Some(CommitLine {
-                    #[cfg(test)]
                     child,
-                    #[cfg(test)]
                     parent,
                     child_column: starting_col,
                     full_interval: starting_row..ending_row,
@@ -831,9 +895,7 @@ enum CommitLineSegment {
 
 #[derive(Debug)]
 pub(crate) struct CommitLine {
-    #[cfg(test)]
     child: Oid,
-    #[cfg(test)]
     parent: Oid,
     child_column: usize,
     pub(crate) full_interval: Range<usize>,
@@ -931,6 +993,23 @@ pub(crate) struct GraphData {
     pub(crate) lines: Vec<Rc<CommitLine>>,
     active_commit_lines: HashMap<CommitLineKey, usize>,
     active_commit_lines_by_parent: HashMap<Oid, SmallVec<[usize; 1]>>,
+    row_by_oid: HashMap<Oid, usize>,
+    child_rows: HashMap<Oid, SmallVec<[usize; 2]>>,
+    /// Changes whenever commits are added or cleared, so derived data knows when to recompute.
+    generation: usize,
+    /// How many commits from the log have been added, not counting injected rows.
+    source_commit_count: usize,
+    injected_rows: InjectedRows,
+    injected_oids: HashSet<Oid>,
+}
+
+/// Rows that aren't in the log, each placed right before the commit it belongs above.
+#[derive(Default)]
+pub(crate) struct InjectedRows {
+    /// The uncommitted changes, shown above every commit.
+    uncommitted: Option<Arc<InitialGraphCommitData>>,
+    /// Stashes, each shown right above the commit it was made on.
+    stashes_by_base: HashMap<Oid, Vec<Arc<InitialGraphCommitData>>>,
 }
 
 impl GraphData {
@@ -947,6 +1026,12 @@ impl GraphData {
             lines: Vec::default(),
             active_commit_lines: HashMap::default(),
             active_commit_lines_by_parent: HashMap::default(),
+            row_by_oid: HashMap::default(),
+            child_rows: HashMap::default(),
+            generation: 0,
+            source_commit_count: 0,
+            injected_rows: InjectedRows::default(),
+            injected_oids: HashSet::default(),
         }
     }
 
@@ -958,6 +1043,12 @@ impl GraphData {
         self.lines.clear();
         self.active_commit_lines.clear();
         self.active_commit_lines_by_parent.clear();
+        self.row_by_oid.clear();
+        self.child_rows.clear();
+        self.generation += 1;
+        self.source_commit_count = 0;
+        self.injected_rows = InjectedRows::default();
+        self.injected_oids.clear();
         self.next_color = BranchColor(0);
         self.max_commit_count = AllCommitCount::NotLoaded;
         self.max_lanes = 0;
@@ -986,112 +1077,258 @@ impl GraphData {
         self.commits.reserve(commits.len());
         self.lines.reserve(commits.len() / 2);
 
+        self.generation += 1;
+        self.source_commit_count += commits.len();
+
         for commit in commits.iter() {
-            let commit_row = self.commits.len();
-
-            let commit_lane = self
-                .parent_to_lanes
-                .get(&commit.sha)
-                .and_then(|lanes| lanes.iter().min().copied());
-
-            let commit_lane = commit_lane.unwrap_or_else(|| self.first_empty_lane_idx());
-
-            let commit_color = self.get_lane_color(commit_lane);
-
-            if let Some(lanes) = self.parent_to_lanes.remove(&commit.sha) {
-                for lane_column in lanes {
-                    let state = &mut self.lane_states[lane_column];
-
-                    if let LaneState::Active {
-                        starting_row,
-                        segments,
-                        ..
-                    } = state
-                    {
-                        if let Some(CommitLineSegment::Curve {
-                            to_column,
-                            curve_kind: CurveKind::Merge,
-                            ..
-                        }) = segments.first_mut()
-                        {
-                            let curve_row = *starting_row + 1;
-                            let would_overlap =
-                                if lane_column != commit_lane && curve_row < commit_row {
-                                    self.commits[curve_row..commit_row]
-                                        .iter()
-                                        .any(|c| c.lane == commit_lane)
-                                } else {
-                                    false
-                                };
-
-                            if would_overlap {
-                                *to_column = lane_column;
-                            }
-                        }
-                    }
-
-                    if let Some(commit_line) =
-                        state.to_commit_lines(commit_row, lane_column, commit_lane, commit_color)
-                    {
-                        self.lines.push(Rc::new(commit_line));
-                    }
+            if let Some(uncommitted) = self.injected_rows.uncommitted.take() {
+                self.injected_oids.insert(uncommitted.sha);
+                self.add_commit(&uncommitted);
+            }
+            if let Some(stashes) = self.injected_rows.stashes_by_base.remove(&commit.sha) {
+                for stash in &stashes {
+                    self.injected_oids.insert(stash.sha);
+                    self.add_commit(stash);
                 }
             }
-
-            commit
-                .parents
-                .iter()
-                .enumerate()
-                .for_each(|(parent_idx, parent)| {
-                    if parent_idx == 0 {
-                        self.lane_states[commit_lane] = LaneState::Active {
-                            parent: *parent,
-                            child: commit.sha,
-                            color: Some(commit_color),
-                            starting_col: commit_lane,
-                            starting_row: commit_row,
-                            destination_column: None,
-                            segments: smallvec![CommitLineSegment::Straight { to_row: usize::MAX }],
-                        };
-
-                        self.parent_to_lanes
-                            .entry(*parent)
-                            .or_default()
-                            .push(commit_lane);
-                    } else {
-                        let new_lane = self.first_empty_lane_idx();
-
-                        self.lane_states[new_lane] = LaneState::Active {
-                            parent: *parent,
-                            child: commit.sha,
-                            color: None,
-                            starting_col: commit_lane,
-                            starting_row: commit_row,
-                            destination_column: None,
-                            segments: smallvec![CommitLineSegment::Curve {
-                                to_column: usize::MAX,
-                                on_row: usize::MAX,
-                                curve_kind: CurveKind::Merge,
-                            },],
-                        };
-
-                        self.parent_to_lanes
-                            .entry(*parent)
-                            .or_default()
-                            .push(new_lane);
-                    }
-                });
-
-            self.max_lanes = self.max_lanes.max(self.lane_states.len());
-
-            self.commits.push(Rc::new(CommitEntry {
-                data: commit.clone(),
-                lane: commit_lane,
-                color_idx: commit_color.0 as usize,
-            }));
+            self.add_commit(commit);
         }
 
         self.max_commit_count = AllCommitCount::Loading(self.commits.len());
+    }
+
+    fn add_commit(&mut self, commit: &Arc<InitialGraphCommitData>) {
+        let commit_row = self.commits.len();
+        self.row_by_oid.insert(commit.sha, commit_row);
+        for parent in &commit.parents {
+            self.child_rows.entry(*parent).or_default().push(commit_row);
+        }
+
+        let commit_lane = self
+            .parent_to_lanes
+            .get(&commit.sha)
+            .and_then(|lanes| lanes.iter().min().copied());
+
+        let commit_lane = commit_lane.unwrap_or_else(|| self.first_empty_lane_idx());
+
+        let commit_color = self.get_lane_color(commit_lane);
+
+        if let Some(lanes) = self.parent_to_lanes.remove(&commit.sha) {
+            for lane_column in lanes {
+                let state = &mut self.lane_states[lane_column];
+
+                if let LaneState::Active {
+                    starting_row,
+                    segments,
+                    ..
+                } = state
+                {
+                    if let Some(CommitLineSegment::Curve {
+                        to_column,
+                        curve_kind: CurveKind::Merge,
+                        ..
+                    }) = segments.first_mut()
+                    {
+                        let curve_row = *starting_row + 1;
+                        let would_overlap = if lane_column != commit_lane && curve_row < commit_row
+                        {
+                            self.commits[curve_row..commit_row]
+                                .iter()
+                                .any(|c| c.lane == commit_lane)
+                        } else {
+                            false
+                        };
+
+                        if would_overlap {
+                            *to_column = lane_column;
+                        }
+                    }
+                }
+
+                if let Some(commit_line) =
+                    state.to_commit_lines(commit_row, lane_column, commit_lane, commit_color)
+                {
+                    self.lines.push(Rc::new(commit_line));
+                }
+            }
+        }
+
+        commit
+            .parents
+            .iter()
+            .enumerate()
+            .for_each(|(parent_idx, parent)| {
+                if parent_idx == 0 {
+                    self.lane_states[commit_lane] = LaneState::Active {
+                        parent: *parent,
+                        child: commit.sha,
+                        color: Some(commit_color),
+                        starting_col: commit_lane,
+                        starting_row: commit_row,
+                        destination_column: None,
+                        segments: smallvec![CommitLineSegment::Straight { to_row: usize::MAX }],
+                    };
+
+                    self.parent_to_lanes
+                        .entry(*parent)
+                        .or_default()
+                        .push(commit_lane);
+                } else {
+                    let new_lane = self.first_empty_lane_idx();
+
+                    self.lane_states[new_lane] = LaneState::Active {
+                        parent: *parent,
+                        child: commit.sha,
+                        color: None,
+                        starting_col: commit_lane,
+                        starting_row: commit_row,
+                        destination_column: None,
+                        segments: smallvec![CommitLineSegment::Curve {
+                            to_column: usize::MAX,
+                            on_row: usize::MAX,
+                            curve_kind: CurveKind::Merge,
+                        },],
+                    };
+
+                    self.parent_to_lanes
+                        .entry(*parent)
+                        .or_default()
+                        .push(new_lane);
+                }
+            });
+
+        self.max_lanes = self.max_lanes.max(self.lane_states.len());
+
+        self.commits.push(Rc::new(CommitEntry {
+            data: commit.clone(),
+            lane: commit_lane,
+            color_idx: commit_color.0 as usize,
+        }));
+    }
+
+    fn row_for(&self, oid: Oid) -> Option<usize> {
+        self.row_by_oid.get(&oid).copied()
+    }
+
+    fn first_parent_row(&self, row: usize) -> Option<usize> {
+        let parent = self.commits.get(row)?.data.parents.first()?;
+        self.row_for(*parent)
+    }
+
+    /// The child that continues the lane of the commit at `row`, i.e. the child drawn on the
+    /// same branch of the graph.
+    fn lane_child_row(&self, row: usize) -> Option<usize> {
+        let commit = self.commits.get(row)?;
+        self.child_rows
+            .get(&commit.data.sha)?
+            .iter()
+            .copied()
+            .find(|&child_row| {
+                self.commits.get(child_row).is_some_and(|child| {
+                    child.lane == commit.lane
+                        && child.data.parents.first() == Some(&commit.data.sha)
+                })
+            })
+    }
+
+    /// The first parent of the commit at `row`, when it continues the same lane.
+    fn lane_parent_row(&self, row: usize) -> Option<usize> {
+        let commit = self.commits.get(row)?;
+        let parent_row = self.first_parent_row(row)?;
+        (self.commits.get(parent_row)?.lane == commit.lane).then_some(parent_row)
+    }
+
+    /// The commit that Go to Newer Commit moves to: the child on the same branch, or else the
+    /// child closest to the commit.
+    fn newer_row_on_branch(&self, row: usize) -> Option<usize> {
+        self.lane_child_row(row).or_else(|| {
+            let commit = self.commits.get(row)?;
+            self.child_rows.get(&commit.data.sha)?.iter().copied().max()
+        })
+    }
+
+    /// Maps every commit drawn on the same lane as the commit at `row` to its first parent, so the
+    /// lane's circles and its lines (including the curve into the commit it forked from) can be
+    /// emphasized.
+    fn lane_first_parents(&self, row: usize) -> HashMap<Oid, Option<Oid>> {
+        let mut first_parents = HashMap::default();
+        let insert = |row: usize, first_parents: &mut HashMap<Oid, Option<Oid>>| {
+            self.commits
+                .get(row)
+                .map(|commit| {
+                    first_parents
+                        .insert(commit.data.sha, commit.data.parents.first().copied())
+                        .is_none()
+                })
+                .unwrap_or(false)
+        };
+
+        insert(row, &mut first_parents);
+        let mut current = row;
+        while let Some(child_row) = self.lane_child_row(current) {
+            if !insert(child_row, &mut first_parents) {
+                break;
+            }
+            current = child_row;
+        }
+        let mut current = row;
+        while let Some(parent_row) = self.lane_parent_row(current) {
+            if !insert(parent_row, &mut first_parents) {
+                break;
+            }
+            current = parent_row;
+        }
+        first_parents
+    }
+
+    /// The fork points in the first-parent history of `head`, ordered from the closest to `head`
+    /// to the oldest, each with its distance from `head` in that history. A fork point is a commit
+    /// in that history with a child (from any branch, merged or not) other than the next commit
+    /// of the history.
+    fn fork_points(&self, head: Oid) -> Vec<(Oid, usize)> {
+        let mut chain_index: HashMap<Oid, usize> = HashMap::default();
+        let mut chain: Vec<Oid> = Vec::new();
+        let mut current = self.row_for(head);
+        while let Some(row) = current {
+            let Some(commit) = self.commits.get(row) else {
+                break;
+            };
+            if chain_index.insert(commit.data.sha, chain.len()).is_some() {
+                break;
+            }
+            chain.push(commit.data.sha);
+            current = self.first_parent_row(row);
+        }
+
+        let mut is_fork_point = vec![false; chain.len()];
+        // A stash or the uncommitted changes don't branch off the history.
+        for commit in self
+            .commits
+            .iter()
+            .filter(|commit| !self.injected_oids.contains(&commit.data.sha))
+        {
+            let child_index = chain_index.get(&commit.data.sha).copied();
+            for (parent_position, parent) in commit.data.parents.iter().enumerate() {
+                let Some(&parent_index) = chain_index.get(parent) else {
+                    continue;
+                };
+                let is_next_in_chain = parent_position == 0
+                    && child_index.map(|index| index + 1) == Some(parent_index);
+                if !is_next_in_chain {
+                    if let Some(flag) = is_fork_point.get_mut(parent_index) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+
+        chain
+            .into_iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(index, _)| is_fork_point.get(*index).copied().unwrap_or(false))
+            .map(|(index, oid)| (oid, index))
+            .collect()
     }
 }
 
@@ -1357,9 +1594,13 @@ fn to_row_center(
     bounds.origin.y + to_row as f32 * row_height + row_height / 2.0 - scroll_offset
 }
 
-fn draw_commit_circle(center_x: Pixels, center_y: Pixels, color: Hsla, window: &mut Window) {
-    let radius = COMMIT_CIRCLE_RADIUS;
-
+fn draw_commit_circle(
+    center_x: Pixels,
+    center_y: Pixels,
+    radius: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
     let mut builder = PathBuilder::fill();
 
     // Start at the rightmost point of the circle
@@ -1387,10 +1628,57 @@ fn draw_commit_circle(center_x: Pixels, center_y: Pixels, color: Hsla, window: &
     }
 }
 
+/// Marks the uncommitted changes, which aren't a commit yet, with a hollow circle.
+fn draw_uncommitted_changes_marker(
+    center_x: Pixels,
+    center_y: Pixels,
+    radius: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut builder = PathBuilder::stroke(COMMIT_CIRCLE_STROKE_WIDTH);
+    builder.move_to(point(center_x + radius, center_y));
+    builder.arc_to(
+        point(radius, radius),
+        px(0.),
+        false,
+        true,
+        point(center_x - radius, center_y),
+    );
+    builder.arc_to(
+        point(radius, radius),
+        px(0.),
+        false,
+        true,
+        point(center_x + radius, center_y),
+    );
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Marks a stash with a square, to tell it apart from the commits around it.
+fn draw_stash_marker(
+    center_x: Pixels,
+    center_y: Pixels,
+    radius: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
+    window.paint_quad(gpui::fill(
+        Bounds::new(
+            point(center_x - radius, center_y - radius),
+            gpui::size(radius * 2., radius * 2.),
+        ),
+        color,
+    ));
+}
+
 /// Lines sharing a `key` are painted on one layer, in ascending key order, in that key's color.
 pub(crate) fn paint_commit_lines<'a>(
     bounds: Bounds<Pixels>,
-    lines: impl IntoIterator<Item = (&'a CommitLine, usize, Hsla)>,
+    lines: impl IntoIterator<Item = (&'a CommitLine, usize, Hsla, Pixels)>,
     first_visible_row: usize,
     row_height: Pixels,
     vertical_scroll_offset: Pixels,
@@ -1402,7 +1690,7 @@ pub(crate) fn paint_commit_lines<'a>(
     };
     let mut layers: BTreeMap<usize, (Hsla, Vec<PathBuilder>)> = BTreeMap::new();
 
-    for (line, key, color) in lines {
+    for (line, key, color, line_width) in lines {
         let Some((start_segment_idx, start_column)) =
             line.get_first_visible_segment_idx(first_visible_row)
         else {
@@ -1420,7 +1708,7 @@ pub(crate) fn paint_commit_lines<'a>(
         let mut current_row = from_y;
         let mut current_column = line_x;
 
-        let mut builder = PathBuilder::stroke(LINE_WIDTH);
+        let mut builder = PathBuilder::stroke(line_width);
         builder.move_to(point(line_x, from_y));
 
         let segments = &line.segments[start_segment_idx..];
@@ -1612,6 +1900,26 @@ pub struct GitGraph {
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
     nav_history: Option<ItemNavHistory>,
+    /// The commit that Go to Newer / Older Commit steps from, and whose branch is emphasized.
+    focused_commit: Option<Oid>,
+    focused_branch: Option<FocusedBranch>,
+    /// Maps a commit reached by Go to Older Commit to the commit it was reached from, so that
+    /// Go to Newer Commit retraces the same path through merges.
+    branch_trail: HashMap<Oid, Oid>,
+    /// The current commit and the fork point that Go to Fork Point last moved to.
+    last_fork_point: Option<(Oid, Oid)>,
+    flashed_commit: Option<(Oid, Instant)>,
+    copied_commit: Option<Oid>,
+    _copied_commit_task: Option<Task<()>>,
+    filter: GraphFilter,
+    /// Every commit's author, loaded the first time the author filter is needed.
+    commit_authors: Option<Rc<HashMap<Oid, SharedString>>>,
+    author_names: Vec<SharedString>,
+    authors_error: Option<SharedString>,
+    _authors_task: Option<Task<()>>,
+    stashes: Vec<GraphStash>,
+    _stashes_task: Option<Task<()>>,
+    has_uncommitted_changes: bool,
 }
 
 impl GitGraph {
@@ -1865,9 +2173,25 @@ impl GitGraph {
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
             nav_history: None,
+            focused_commit: None,
+            focused_branch: None,
+            branch_trail: HashMap::default(),
+            last_fork_point: None,
+            flashed_commit: None,
+            copied_commit: None,
+            _copied_commit_task: None,
+            filter: GraphFilter::default(),
+            commit_authors: None,
+            author_names: Vec::new(),
+            authors_error: None,
+            _authors_task: None,
+            stashes: Vec::new(),
+            _stashes_task: None,
+            has_uncommitted_changes: false,
         };
 
         this.fetch_initial_graph_data(cx);
+        this.resolve_stashes(cx);
         this
     }
 
@@ -1883,15 +2207,15 @@ impl GitGraph {
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
-                        if let Some(pending_sha_index) =
-                            self.pending_select_sha.take().and_then(|oid| {
-                                repository
-                                    .read(cx)
-                                    .get_graph_data(source.clone(), *order)
-                                    .and_then(|data| data.commit_oid_to_index.get(&oid).copied())
-                            })
+                        if self.filter.is_active() {
+                            self.rebuild_graph(cx);
+                        }
+                        if let Some(pending_row) = self
+                            .pending_select_sha
+                            .take()
+                            .and_then(|oid| self.graph_data.row_for(oid))
                         {
-                            self.select_entry(pending_sha_index, ScrollStrategy::Nearest, cx);
+                            self.select_entry(pending_row, ScrollStrategy::Nearest, cx);
                         }
                         let count = match self.graph_data.max_commit_count {
                             AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
@@ -1906,9 +2230,11 @@ impl GitGraph {
                         cx.notify();
                     }
                     GitGraphEvent::CountUpdated(commit_count) => {
-                        let old_count = self.graph_data.commits.len();
-
-                        if let Some(pending_selection_index) =
+                        // Filters look at whole histories, so they need every commit loaded so far.
+                        let is_loading = if self.filter.is_active() {
+                            self.rebuild_graph(cx).1
+                        } else {
+                            let old_count = self.graph_data.source_commit_count;
                             repository.update(cx, |repository, cx| {
                                 let GraphDataResponse {
                                     commits,
@@ -1921,22 +2247,18 @@ impl GitGraph {
                                     cx,
                                 );
                                 self.graph_data.add_commits(commits);
-
-                                let pending_sha_index = self.pending_select_sha.and_then(|oid| {
-                                    repository.get_graph_data(source.clone(), *order).and_then(
-                                        |data| data.commit_oid_to_index.get(&oid).copied(),
-                                    )
-                                });
-
-                                if !is_loading && pending_sha_index.is_none() {
-                                    self.pending_select_sha.take();
-                                }
-
-                                pending_sha_index
+                                is_loading
                             })
-                        {
-                            self.select_entry(pending_selection_index, ScrollStrategy::Nearest, cx);
-                            self.pending_select_sha.take();
+                        };
+
+                        let pending_row = self
+                            .pending_select_sha
+                            .and_then(|oid| self.graph_data.row_for(oid));
+                        if let Some(pending_row) = pending_row {
+                            self.pending_select_sha = None;
+                            self.select_entry(pending_row, ScrollStrategy::Nearest, cx);
+                        } else if !is_loading {
+                            self.pending_select_sha = None;
                         }
 
                         cx.notify();
@@ -1958,6 +2280,15 @@ impl GitGraph {
                     self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
+                self.resolve_stashes(cx);
+            }
+            RepositoryEvent::StatusesChanged if self.log_source == LogSource::All => {
+                let has_uncommitted_changes = repository.read(cx).status_summary().count > 0;
+                if has_uncommitted_changes != self.has_uncommitted_changes {
+                    self.rebuild_graph(cx);
+                }
+                // The uncommitted changes row shows how many files changed.
+                cx.notify();
             }
             RepositoryEvent::GraphEvent(_, _) => {}
             _ => {}
@@ -1965,14 +2296,444 @@ impl GitGraph {
     }
 
     fn fetch_initial_graph_data(&mut self, cx: &mut App) {
-        if let Some(repository) = self.get_repository(cx) {
-            repository.update(cx, |repository, cx| {
-                let commits = repository
-                    .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
-                    .commits;
-                self.graph_data.add_commits(commits);
-            });
+        self.rebuild_graph(cx);
+    }
+
+    /// Lays the graph out again from every commit loaded so far, applying the filters and placing
+    /// the stash and uncommitted changes rows. Returns the row count and whether commits are still
+    /// loading.
+    fn rebuild_graph(&mut self, cx: &mut App) -> (usize, bool) {
+        let selected_sha = self
+            .selected_entry_idx
+            .and_then(|row| self.graph_data.commits.get(row))
+            .map(|commit| commit.data.sha);
+        self.graph_data.clear();
+        self.hovered_entry_idx = None;
+        let Some(repository) = self.get_repository(cx) else {
+            return (0, false);
+        };
+        let log_source = self.log_source.clone();
+        let log_order = self.log_order;
+        let (commits, is_loading) = repository.update(cx, |repository, cx| {
+            let response = repository.graph_data(log_source, log_order, 0..usize::MAX, cx);
+            (response.commits.to_vec(), response.is_loading)
+        });
+        let source_commit_count = commits.len();
+        let repository = repository.read(cx);
+        self.has_uncommitted_changes = repository.status_summary().count > 0;
+        let commits = self.filtered_commits(commits, repository);
+        self.graph_data.injected_rows = self.injected_rows(&commits);
+        self.graph_data.add_commits(&commits);
+        self.graph_data.source_commit_count = source_commit_count;
+        if !is_loading {
+            self.graph_data.max_commit_count =
+                AllCommitCount::FullyLoaded(self.graph_data.commits.len());
         }
+        if let Some(sha) = selected_sha {
+            self.selected_entry_idx = self.graph_data.row_for(sha);
+        }
+        (self.graph_data.commits.len(), is_loading)
+    }
+
+    /// Keeps the commits the filters show. Without the history of every branch, the branch filters
+    /// keep whole histories, so parents stay as they are; the author filter skips commits, so each
+    /// kept commit's parents become its closest kept ancestors.
+    fn filtered_commits(
+        &self,
+        commits: Vec<Arc<InitialGraphCommitData>>,
+        repository: &Repository,
+    ) -> Vec<Arc<InitialGraphCommitData>> {
+        if !self.filter.is_active() || self.log_source != LogSource::All {
+            return commits;
+        }
+        let remote_names = repository
+            .branch_list
+            .iter()
+            .filter_map(|branch| branch.remote_name())
+            .map(|remote| remote.to_string())
+            .collect::<HashSet<_>>();
+        let row_of = commits
+            .iter()
+            .enumerate()
+            .map(|(row, commit)| (commit.sha, row))
+            .collect::<HashMap<_, _>>();
+
+        let mut visible = vec![true; commits.len()];
+        if !self.filter.branches.is_empty() || self.filter.hide_remote_branches {
+            visible = vec![false; commits.len()];
+            let mut pending = commits
+                .iter()
+                .enumerate()
+                .filter(|(_, commit)| {
+                    commit.ref_names.iter().any(|decoration| {
+                        if self.filter.branches.is_empty() {
+                            !is_remote_decoration(decoration, &remote_names)
+                        } else {
+                            Self::ref_name_from_decoration(decoration)
+                                .is_some_and(|name| self.filter.branches.contains(&name))
+                        }
+                    })
+                })
+                .map(|(row, _)| row)
+                .collect::<Vec<_>>();
+            while let Some(row) = pending.pop() {
+                let Some(is_visible) = visible.get_mut(row) else {
+                    continue;
+                };
+                if *is_visible {
+                    continue;
+                }
+                *is_visible = true;
+                if let Some(commit) = commits.get(row) {
+                    pending.extend(
+                        commit
+                            .parents
+                            .iter()
+                            .filter_map(|parent| row_of.get(parent).copied()),
+                    );
+                }
+            }
+        }
+
+        // While the authors are loading, the author filter shows everything.
+        let authors = self
+            .commit_authors
+            .as_ref()
+            .filter(|_| !self.filter.authors.is_empty());
+        let kept = commits
+            .iter()
+            .zip(&visible)
+            .map(|(commit, is_visible)| {
+                *is_visible
+                    && authors.is_none_or(|authors| {
+                        authors
+                            .get(&commit.sha)
+                            .is_some_and(|author| self.filter.authors.contains(author))
+                    })
+            })
+            .collect::<Vec<_>>();
+
+        let mut closest_kept_ancestors: Vec<SmallVec<[Oid; 1]>> =
+            vec![SmallVec::new(); commits.len()];
+        if authors.is_some() {
+            // Parents always come after their children in the log, so walking it backwards
+            // visits each parent before its children.
+            for row in (0..commits.len()).rev() {
+                let mut ancestors: SmallVec<[Oid; 1]> = SmallVec::new();
+                let parents = commits
+                    .get(row)
+                    .map(|commit| &commit.parents[..])
+                    .unwrap_or(&[]);
+                for parent in parents {
+                    let Some(&parent_row) = row_of.get(parent) else {
+                        continue;
+                    };
+                    let reached = if kept.get(parent_row).copied().unwrap_or(false) {
+                        SmallVec::from_slice(&[*parent])
+                    } else {
+                        closest_kept_ancestors
+                            .get(parent_row)
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    for oid in reached {
+                        if !ancestors.contains(&oid) {
+                            ancestors.push(oid);
+                        }
+                    }
+                }
+                if let Some(slot) = closest_kept_ancestors.get_mut(row) {
+                    *slot = ancestors;
+                }
+            }
+        }
+
+        commits
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| kept.get(*row).copied().unwrap_or(false))
+            .map(|(row, commit)| {
+                let parents = if authors.is_some() {
+                    closest_kept_ancestors.get(row).cloned().unwrap_or_default()
+                } else {
+                    commit.parents.clone()
+                };
+                let ref_names = if self.filter.hide_remote_branches {
+                    commit
+                        .ref_names
+                        .iter()
+                        .filter(|decoration| !is_remote_decoration(decoration, &remote_names))
+                        .cloned()
+                        .collect()
+                } else {
+                    commit.ref_names.clone()
+                };
+                if parents == commit.parents && ref_names.len() == commit.ref_names.len() {
+                    commit.clone()
+                } else {
+                    Arc::new(InitialGraphCommitData {
+                        sha: commit.sha,
+                        parents,
+                        ref_names,
+                    })
+                }
+            })
+            .collect()
+    }
+
+    /// The stash and uncommitted changes rows, for the history of every branch.
+    fn injected_rows(&self, commits: &[Arc<InitialGraphCommitData>]) -> InjectedRows {
+        let mut rows = InjectedRows::default();
+        // Placed among the commits of one author, they would look like that author's work.
+        if self.log_source != LogSource::All || !self.filter.authors.is_empty() {
+            return rows;
+        }
+        let shown = commits
+            .iter()
+            .map(|commit| commit.sha)
+            .collect::<HashSet<_>>();
+        if self.has_uncommitted_changes
+            && let Some(head) = self.head_oid_from(commits)
+            && let Some(oid) = uncommitted_changes_oid()
+        {
+            rows.uncommitted = Some(Arc::new(InitialGraphCommitData {
+                sha: oid,
+                parents: smallvec![head],
+                ref_names: Vec::new(),
+            }));
+        }
+        for stash in &self.stashes {
+            if shown.contains(&stash.base) {
+                rows.stashes_by_base
+                    .entry(stash.base)
+                    .or_default()
+                    .push(Arc::new(InitialGraphCommitData {
+                        sha: stash.oid,
+                        parents: smallvec![stash.base],
+                        ref_names: vec![stash_name(stash.index).into()],
+                    }));
+            }
+        }
+        rows
+    }
+
+    /// The checked out commit, as decorated in the log.
+    fn head_oid_from(&self, commits: &[Arc<InitialGraphCommitData>]) -> Option<Oid> {
+        commits
+            .iter()
+            .find(|commit| {
+                commit.ref_names.iter().any(|decoration| {
+                    decoration.as_ref() == "HEAD" || decoration.starts_with("HEAD -> ")
+                })
+            })
+            .map(|commit| commit.sha)
+    }
+
+    fn row_kind(&self, row: usize) -> RowKind {
+        let Some(commit) = self.graph_data.commits.get(row) else {
+            return RowKind::Commit;
+        };
+        if commit.data.sha.is_zero() {
+            return RowKind::UncommittedChanges;
+        }
+        match self
+            .stashes
+            .iter()
+            .find(|stash| stash.oid == commit.data.sha)
+        {
+            Some(stash) => RowKind::Stash { index: stash.index },
+            None => RowKind::Commit,
+        }
+    }
+
+    /// Finds the commit each stash was made on, so its row can go right above that commit.
+    fn resolve_stashes(&mut self, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let entries = repository.read(cx).cached_stash().entries;
+        let states = repository.update(cx, |repository, cx| {
+            entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.index,
+                        entry.oid,
+                        repository.fetch_commit_data(entry.oid, true, cx).clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        self._stashes_task = Some(cx.spawn(async move |this, cx| {
+            let mut stashes = Vec::with_capacity(states.len());
+            for (index, oid, state) in states {
+                let data = match state {
+                    CommitDataState::Loaded(data) => Some(data),
+                    CommitDataState::Loading(Some(receiver)) => receiver.await.ok(),
+                    CommitDataState::Loading(None) => None,
+                };
+                if let Some(base) = data.and_then(|data| data.parents.first().copied()) {
+                    stashes.push(GraphStash { index, oid, base });
+                }
+            }
+            this.update(cx, |this, cx| {
+                if this.stashes != stashes {
+                    this.stashes = stashes;
+                    if this.log_source == LogSource::All {
+                        this.rebuild_graph(cx);
+                    }
+                    cx.notify();
+                }
+            })
+            .log_err();
+        }));
+    }
+
+    fn ensure_authors_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.commit_authors.is_none() && self._authors_task.is_none() {
+            self.load_authors(cx);
+        }
+    }
+
+    fn load_authors(&mut self, cx: &mut Context<Self>) {
+        let runner = match self.git_runner(cx) {
+            Ok(runner) => runner,
+            Err(message) => {
+                self.authors_error = Some(message);
+                return;
+            }
+        };
+        let task = load_commit_authors(&runner, cx);
+        self._authors_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this._authors_task = None;
+                match result {
+                    Ok(authors) => {
+                        this.author_names = authors
+                            .iter()
+                            .map(|(_, author)| author.clone())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        this.commit_authors = Some(Rc::new(authors.into_iter().collect()));
+                        this.authors_error = None;
+                        if !this.filter.authors.is_empty() {
+                            this.rebuild_graph(cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.authors_error = Some(format!("{error:#}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
+    fn git_runner(&self, cx: &App) -> Result<GitRunner, SharedString> {
+        let repository = self
+            .get_repository(cx)
+            .ok_or_else(|| t!("The repository is no longer open"))?;
+        let workspace = self
+            .workspace
+            .upgrade()
+            .ok_or_else(|| t!("The repository is no longer open"))?;
+        GitRunner::new(
+            repository.read(cx),
+            workspace.read(cx).project().read(cx),
+            cx,
+        )
+    }
+
+    fn graph_actions(&self, cx: &Context<Self>) -> Option<GraphActions> {
+        let repository = self.get_repository(cx)?;
+        Some(GraphActions {
+            repository: repository.downgrade(),
+            workspace: self.workspace.clone(),
+            graph: cx.weak_entity(),
+            runner: self.git_runner(cx),
+        })
+    }
+
+    /// Reads the graph from git again, after an operation that changes refs Wu doesn't watch,
+    /// such as tags and remotes.
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(repository) = self.get_repository(cx) {
+            repository.update(cx, |repository, _| repository.reload_graph_data());
+        }
+        if self.filter.authors.is_empty() {
+            self.commit_authors = None;
+            self.author_names.clear();
+        } else {
+            self.load_authors(cx);
+        }
+        self.resolve_stashes(cx);
+        self.invalidate_state(cx);
+    }
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_graph(cx);
+        self.search_state.state.next_state();
+        cx.emit(ItemEvent::Edit);
+        cx.notify();
+    }
+
+    pub(crate) fn show_only_branch(&mut self, branch: SharedString, cx: &mut Context<Self>) {
+        self.filter.branches = BTreeSet::from([branch]);
+        self.apply_filter(cx);
+    }
+
+    fn toggle_branch_filter(&mut self, branch: SharedString, cx: &mut Context<Self>) {
+        if !self.filter.branches.remove(&branch) {
+            self.filter.branches.insert(branch);
+        }
+        self.apply_filter(cx);
+    }
+
+    fn show_all_branches(&mut self, cx: &mut Context<Self>) {
+        self.filter.branches.clear();
+        self.apply_filter(cx);
+    }
+
+    fn toggle_author_filter(&mut self, author: SharedString, cx: &mut Context<Self>) {
+        if !self.filter.authors.remove(&author) {
+            self.filter.authors.insert(author);
+        }
+        self.apply_filter(cx);
+    }
+
+    fn show_all_authors(&mut self, cx: &mut Context<Self>) {
+        self.filter.authors.clear();
+        self.apply_filter(cx);
+    }
+
+    fn set_hide_remote_branches(&mut self, hide: bool, cx: &mut Context<Self>) {
+        self.filter.hide_remote_branches = hide;
+        self.apply_filter(cx);
+    }
+
+    /// The local and remote branch names, for the branch filter.
+    fn branch_names(&self, cx: &App) -> (Vec<SharedString>, Vec<SharedString>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut local = Vec::new();
+        let mut remote = Vec::new();
+        for branch in repository.read(cx).branch_list.iter() {
+            let name = SharedString::from(branch.name().to_string());
+            if branch.is_remote() {
+                if !name.ends_with("/HEAD") {
+                    remote.push(name);
+                }
+            } else {
+                local.push(name);
+            }
+        }
+        local.sort();
+        remote.sort();
+        (local, remote)
     }
 
     fn get_repository(&self, cx: &App) -> Option<Entity<Repository>> {
@@ -2039,9 +2800,10 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chip = self.render_chip(name, accent_color, is_head);
-        let Some(ref_name) = Self::ref_name_from_decoration(name) else {
+        if Self::ref_name_from_decoration(name).is_none() {
             return chip.into_any_element();
-        };
+        }
+        let decoration = name.clone();
         div()
             .min_w_0()
             .child(chip)
@@ -2051,7 +2813,7 @@ impl GitGraph {
                     this.deploy_entry_context_menu(
                         event.position,
                         commit_idx,
-                        Some(ref_name.clone()),
+                        Some(decoration.clone()),
                         window,
                         cx,
                     );
@@ -2088,6 +2850,7 @@ impl GitGraph {
                     ..(range.end + FETCH_RANGE)
                         .min(self.graph_data.commits.len().saturating_sub(1))]
                     .iter()
+                    .filter(|commit| !commit.data.sha.is_zero())
                     .for_each(|commit| {
                         repository.fetch_commit_data(commit.data.sha, false, cx);
                     });
@@ -2107,6 +2870,19 @@ impl GitGraph {
                         div().h(row_height).into_any_element(),
                     ];
                 };
+
+                if commit.data.sha.is_zero() {
+                    let changed_files = repository.read(cx).status_summary().count;
+                    return vec![
+                        Label::new(t!("Uncommitted Changes ({count})", count = changed_files))
+                            .italic()
+                            .truncate()
+                            .into_any_element(),
+                        div().into_any_element(),
+                        div().into_any_element(),
+                        Label::new("*").color(Color::Muted).into_any_element(),
+                    ];
+                }
 
                 let data = repository.update(cx, |repository, cx| {
                     repository
@@ -2210,7 +2986,28 @@ impl GitGraph {
                         .into_any_element(),
                     column_label(formatted_time.into()),
                     column_label(author_name),
-                    column_label(short_sha.into()),
+                    {
+                        let sha = commit.data.sha;
+                        let sha_label = if self.copied_commit == Some(sha) {
+                            Label::new(t!("Copied!"))
+                                .color(Color::Success)
+                                .truncate()
+                                .into_any_element()
+                        } else {
+                            column_label(short_sha.into())
+                        };
+                        div()
+                            .id(ElementId::NamedInteger("commit-sha".into(), idx as u64))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .child(sha_label)
+                            .tooltip(Tooltip::text(t!("Copy Commit SHA")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_commit_sha_from_table(sha, cx);
+                            }))
+                            .into_any_element()
+                    },
                 ]
             })
             .collect()
@@ -2412,6 +3209,13 @@ impl GitGraph {
         scroll_strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
+        if let Some(commit) = self.graph_data.commits.get(idx)
+            && self.focused_commit != Some(commit.data.sha)
+        {
+            self.focused_commit = Some(commit.data.sha);
+            cx.notify();
+        }
+
         if self.selected_entry_idx == Some(idx) || idx >= self.graph_data.commits.len() {
             debug_assert!(
                 idx < self.graph_data.commits.len(),
@@ -2435,6 +3239,13 @@ impl GitGraph {
         let Some(commit) = self.graph_data.commits.get(idx) else {
             return;
         };
+
+        // The uncommitted changes aren't a commit, so they have no message or diff to load.
+        if commit.data.sha.is_zero() {
+            cx.emit(ItemEvent::Edit);
+            cx.notify();
+            return;
+        }
 
         let Some(repository) = self.get_repository(cx) else {
             return;
@@ -2581,22 +3392,24 @@ impl GitGraph {
                 .contains_key(&repo_id)
         {
             self.repo_id = repo_id;
+            // Branches, authors and stashes belong to the previous repository.
+            self.filter = GraphFilter::default();
+            self.commit_authors = None;
+            self.author_names.clear();
+            self._authors_task = None;
+            self.stashes.clear();
+            self.focused_commit = None;
+            self.branch_trail.clear();
+            self.last_fork_point = None;
             self.invalidate_state(cx);
+            self.resolve_stashes(cx);
+            cx.emit(ItemEvent::UpdateTab);
         }
     }
 
     pub fn select_commit_by_sha(&mut self, sha: impl TryInto<Oid>, cx: &mut Context<Self>) {
         fn inner(this: &mut GitGraph, oid: Oid, cx: &mut Context<GitGraph>) {
-            let Some(selected_repository) = this.get_repository(cx) else {
-                return;
-            };
-
-            let Some(index) = selected_repository
-                .read(cx)
-                .get_graph_data(this.log_source.clone(), this.log_order)
-                .and_then(|data| data.commit_oid_to_index.get(&oid))
-                .copied()
-            else {
+            let Some(index) = this.graph_data.row_for(oid) else {
                 this.pending_select_sha = Some(oid);
                 return;
             };
@@ -2608,6 +3421,219 @@ impl GitGraph {
         if let Ok(oid) = sha.try_into() {
             inner(self, oid, cx);
         }
+    }
+
+    fn head_oid(&self, cx: &App) -> Option<Oid> {
+        let repository = self.get_repository(cx)?;
+        let head_commit = repository.read(cx).head_commit.as_ref()?;
+        head_commit.sha.parse::<Oid>().ok()
+    }
+
+    /// Scrolls to the commit at `row`, focuses it and flashes its row, without opening its details.
+    fn reveal_commit(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(commit) = self.graph_data.commits.get(row) else {
+            return;
+        };
+        let sha = commit.data.sha;
+        self.focused_commit = Some(sha);
+        self.flashed_commit = Some((sha, Instant::now()));
+        self.table_interaction_state.update(cx, |state, cx| {
+            state
+                .scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Center);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn show_navigation_message(&self, message: SharedString, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        NotificationId::unique::<GitGraphNavigationMessage>(),
+                        message.to_string(),
+                    )
+                    .autohide(),
+                    cx,
+                );
+            })
+            .log_err();
+    }
+
+    fn go_to_current_commit(
+        &mut self,
+        _: &GoToCurrentCommit,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(head) = self.head_oid(cx) else {
+            return;
+        };
+        match self.graph_data.row_for(head) {
+            Some(row) => self.reveal_commit(row, cx),
+            None => self.show_navigation_message(
+                t!("The current commit is not shown in the Git Graph."),
+                cx,
+            ),
+        }
+    }
+
+    fn go_to_newer_commit(&mut self, _: &GoToNewerCommit, _: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_branch_commit(false, cx);
+    }
+
+    fn go_to_older_commit(&mut self, _: &GoToOlderCommit, _: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_branch_commit(true, cx);
+    }
+
+    /// Steps to the parent (older) or child (newer) of the focused commit on its branch, so any
+    /// branch can be walked through without checking it out. Without a focused commit, the walk
+    /// starts at the current commit: Newer goes to it, and Older goes to its parent.
+    fn go_to_branch_commit(&mut self, older: bool, cx: &mut Context<Self>) {
+        let focused_row = self
+            .focused_commit
+            .and_then(|focused_commit| self.graph_data.row_for(focused_commit));
+        let Some(mut row) = focused_row.or_else(|| {
+            self.head_oid(cx)
+                .and_then(|head| self.graph_data.row_for(head))
+        }) else {
+            return;
+        };
+        if focused_row.is_none() && !older {
+            self.reveal_commit(row, cx);
+            return;
+        }
+        let Some(sha) = self
+            .graph_data
+            .commits
+            .get(row)
+            .map(|commit| commit.data.sha)
+        else {
+            return;
+        };
+
+        let next_row = if older {
+            self.graph_data.first_parent_row(row)
+        } else {
+            self.branch_trail
+                .get(&sha)
+                .and_then(|child| self.graph_data.row_for(*child))
+                .or_else(|| self.graph_data.newer_row_on_branch(row))
+        };
+        if let Some(next_row) = next_row {
+            if older && let Some(parent) = self.graph_data.commits.get(next_row) {
+                self.branch_trail.insert(parent.data.sha, sha);
+            }
+            row = next_row;
+        }
+        // Stays on the commit when there is nothing further in that direction.
+        self.reveal_commit(row, cx);
+    }
+
+    fn go_to_newer_fork_point(
+        &mut self,
+        _: &GoToNewerForkPoint,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to_fork_point(false, cx);
+    }
+
+    fn go_to_older_fork_point(
+        &mut self,
+        _: &GoToOlderForkPoint,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.go_to_fork_point(true, cx);
+    }
+
+    /// The first press goes to the fork point closest to the current commit; after that, each
+    /// press moves to the next older or newer one, staying on the last one in that direction.
+    fn go_to_fork_point(&mut self, older: bool, cx: &mut Context<Self>) {
+        let Some(head) = self.head_oid(cx) else {
+            return;
+        };
+        let fork_points = self.graph_data.fork_points(head);
+        let (Some(closest), Some(oldest)) = (fork_points.first(), fork_points.last()) else {
+            self.show_navigation_message(
+                t!("The current branch has no fork points in the Git Graph."),
+                cx,
+            );
+            return;
+        };
+
+        let after = self
+            .last_fork_point
+            .filter(|(last_head, _)| *last_head == head)
+            .and_then(|(_, last_fork_point)| {
+                fork_points
+                    .iter()
+                    .find(|(oid, _)| *oid == last_fork_point)
+                    .map(|(_, index)| *index)
+            });
+        let target = match after {
+            None => closest,
+            Some(after) if older => fork_points
+                .iter()
+                .find(|(_, index)| *index > after)
+                .unwrap_or(oldest),
+            Some(after) => fork_points
+                .iter()
+                .rev()
+                .find(|(_, index)| *index < after)
+                .unwrap_or(closest),
+        }
+        .0;
+
+        self.last_fork_point = Some((head, target));
+        if let Some(row) = self.graph_data.row_for(target) {
+            self.reveal_commit(row, cx);
+        }
+    }
+
+    /// Recomputes the emphasized branch when the focused commit or the loaded commits change.
+    fn update_focused_branch(&mut self) {
+        let Some(focused_commit) = self.focused_commit else {
+            self.focused_branch = None;
+            return;
+        };
+        let generation = self.graph_data.generation;
+        if self.focused_branch.as_ref().is_some_and(|branch| {
+            branch.commit == focused_commit && branch.graph_generation == generation
+        }) {
+            return;
+        }
+        self.focused_branch = self
+            .graph_data
+            .row_for(focused_commit)
+            .map(|row| FocusedBranch {
+                commit: focused_commit,
+                graph_generation: generation,
+                first_parents: Rc::new(self.graph_data.lane_first_parents(row)),
+            });
+    }
+
+    /// How strongly the flashed commit's row is highlighted, fading from 1 to 0.
+    fn flash_strength(&self) -> Option<(Oid, f32)> {
+        let (sha, flashed_at) = self.flashed_commit?;
+        let progress = flashed_at.elapsed().as_secs_f32() / FLASH_DURATION.as_secs_f32();
+        (progress < 1.).then(|| (sha, 1. - progress))
+    }
+
+    fn copy_commit_sha_from_table(&mut self, sha: Oid, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(sha.to_string()));
+        self.copied_commit = Some(sha);
+        self._copied_commit_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_STATE_DURATION).await;
+            this.update(cx, |this, cx| {
+                this.copied_commit = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     fn open_selected_commit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2701,20 +3727,87 @@ impl GitGraph {
         self.copy_commit_tag(selected_entry_index, window, cx);
     }
 
+    /// `decoration` is the clicked ref chip's text in git's `%D` format, such as `tag: v1.0`.
     fn deploy_entry_context_menu(
         &mut self,
         position: Point<Pixels>,
         index: usize,
-        ref_name: Option<SharedString>,
+        decoration: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(commit) = self.graph_data.commits.get(index) else {
+        let Some(commit) = self.graph_data.commits.get(index).cloned() else {
             return;
         };
-        let repository = self
-            .get_repository(cx)
-            .map(|repository| repository.downgrade());
+        let actions = self.graph_actions(cx);
+        match (self.row_kind(index), actions.clone()) {
+            (RowKind::UncommittedChanges, Some(actions)) => {
+                let menu = uncommitted_changes_context_menu(
+                    actions,
+                    self.focus_handle.clone(),
+                    window,
+                    cx,
+                );
+                self.set_context_menu(menu, position, Some(index), window, cx);
+                return;
+            }
+            (RowKind::Stash { index: stash_index }, Some(actions)) => {
+                let menu = stash_context_menu(
+                    actions,
+                    stash_index,
+                    commit.data.sha,
+                    self.focus_handle.clone(),
+                    window,
+                    cx,
+                );
+                self.set_context_menu(menu, position, Some(index), window, cx);
+                return;
+            }
+            (RowKind::UncommittedChanges | RowKind::Stash { .. }, None) => return,
+            (RowKind::Commit, _) => {}
+        }
+
+        let ref_name = decoration
+            .as_deref()
+            .and_then(Self::ref_name_from_decoration);
+        let repository_entity = self.get_repository(cx);
+        let graph_ref = decoration
+            .as_deref()
+            .zip(repository_entity.as_ref())
+            .and_then(|(decoration, repository)| classify_ref(decoration, repository.read(cx)));
+        let current_branch = repository_entity.as_ref().and_then(|repository| {
+            repository
+                .read(cx)
+                .branch
+                .as_ref()
+                .map(|branch| SharedString::from(branch.name().to_string()))
+        });
+        let subject = repository_entity.as_ref().and_then(|repository| {
+            match repository.update(cx, |repository, cx| {
+                repository
+                    .fetch_commit_data(commit.data.sha, false, cx)
+                    .clone()
+            }) {
+                CommitDataState::Loaded(data) => Some(data.subject.clone()),
+                CommitDataState::Loading(_) => None,
+            }
+        });
+        let graph_actions = actions.map(|actions| -> Box<dyn FnOnce(ContextMenu) -> ContextMenu> {
+            match graph_ref {
+                Some(graph_ref) => {
+                    Box::new(move |menu| add_ref_actions(menu, actions, graph_ref, current_branch))
+                }
+                None => {
+                    let target = CommitMenuTarget {
+                        sha: commit.data.sha,
+                        subject,
+                        parents: commit.data.parents.clone(),
+                    };
+                    Box::new(move |menu| add_commit_actions(menu, actions, target))
+                }
+            }
+        });
+        let repository = repository_entity.map(|repository| repository.downgrade());
         let context_menu = commit_context_menu(
             CommitContextMenuData {
                 sha: commit.data.sha,
@@ -2730,6 +3823,7 @@ impl GitGraph {
             self.focus_handle.clone(),
             repository,
             self.workspace.clone(),
+            graph_actions,
             window,
             cx,
         );
@@ -2973,6 +4067,394 @@ impl GitGraph {
                                     )
                                 },
                             ),
+                    ),
+            )
+            .when(!matches!(self.log_source, LogSource::Path(_)), |this| {
+                this.child(self.render_navigation_buttons())
+            })
+    }
+
+    fn render_navigation_buttons(&self) -> impl IntoElement {
+        let focus_handle = self.focus_handle.clone();
+        let navigation_button = |id: &'static str,
+                                 icon: IconName,
+                                 direction: Option<IconName>,
+                                 title: SharedString,
+                                 description: SharedString,
+                                 action: Box<dyn Action>| {
+            ButtonLike::new(id)
+                .child(
+                    h_flex()
+                        .gap_0p5()
+                        .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                        .when_some(direction, |this, direction| {
+                            this.child(
+                                Icon::new(direction)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        }),
+                )
+                .tooltip({
+                    let action = action.boxed_clone();
+                    let focus_handle = focus_handle.clone();
+                    move |_, cx| {
+                        Tooltip::with_meta_in(
+                            title.clone(),
+                            Some(action.as_ref()),
+                            description.clone(),
+                            &focus_handle,
+                            cx,
+                        )
+                    }
+                })
+                .on_click({
+                    let focus_handle = focus_handle.clone();
+                    move |_, window, cx| {
+                        // Dispatched on the graph itself, since clicking a button doesn't move focus into it.
+                        focus_handle.dispatch_action(action.as_ref(), window, cx);
+                    }
+                })
+        };
+
+        h_flex()
+            .gap_1()
+            .child(Divider::vertical())
+            .child(navigation_button(
+                "git-graph-go-to-current-commit",
+                IconName::Crosshair,
+                None,
+                t!("Go to Current Commit"),
+                t!("Scroll to the checked out commit"),
+                GoToCurrentCommit.boxed_clone(),
+            ))
+            .child(Divider::vertical())
+            .child(navigation_button(
+                "git-graph-go-to-newer-commit",
+                IconName::GitCommit,
+                Some(IconName::ArrowUp),
+                t!("Go to Newer Commit"),
+                t!("On the branch of the selected commit, or of the current commit if none is selected"),
+                GoToNewerCommit.boxed_clone(),
+            ))
+            .child(navigation_button(
+                "git-graph-go-to-older-commit",
+                IconName::GitCommit,
+                Some(IconName::ArrowDown),
+                t!("Go to Older Commit"),
+                t!("The parent, on the branch of the selected commit, or of the current commit if none is selected"),
+                GoToOlderCommit.boxed_clone(),
+            ))
+            .child(Divider::vertical())
+            .child(navigation_button(
+                "git-graph-go-to-newer-fork-point",
+                IconName::GitBranch,
+                Some(IconName::ArrowUp),
+                t!("Go to Newer Fork Point"),
+                t!("The next fork point of the current branch that is closer to the current commit"),
+                GoToNewerForkPoint.boxed_clone(),
+            ))
+            .child(navigation_button(
+                "git-graph-go-to-older-fork-point",
+                IconName::GitBranch,
+                Some(IconName::ArrowDown),
+                t!("Go to Older Fork Point"),
+                t!("The next older fork point of the current branch. The first press goes to the fork point closest to the current commit"),
+                GoToOlderForkPoint.boxed_clone(),
+            ))
+    }
+
+    fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let working_directory = repository.read(cx).work_directory_abs_path.to_path_buf();
+        self.focus_handle.dispatch_action(
+            &workspace::OpenTerminal {
+                working_directory,
+                local: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let graph = cx.weak_entity();
+        let repository_name = self
+            .get_repository(cx)
+            .map(|repository| repository.read(cx).display_name())
+            .unwrap_or_default();
+        let selection_label = |selected: &BTreeSet<SharedString>| match selected.len() {
+            0 => t!("All"),
+            1 => selected.iter().next().cloned().unwrap_or_default(),
+            count => t!("{count} selected", count = count),
+        };
+        let dropdown_trigger = |id: &'static str, label: SharedString| {
+            Button::new(id, label)
+                .label_size(LabelSize::Small)
+                .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
+        };
+        let icon_button = |id: &'static str, icon: IconName, tooltip: SharedString| {
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(tooltip))
+        };
+
+        let repository_menu = PopoverMenu::new("git-graph-repository-menu")
+            .trigger(dropdown_trigger(
+                "git-graph-repository-trigger",
+                t!("Repository: {name}", name = repository_name),
+            ))
+            .menu({
+                let graph = graph.clone();
+                move |window, cx| {
+                    let graph = graph.upgrade()?;
+                    let (mut repositories, current) = graph.read_with(cx, |graph, cx| {
+                        let repositories = graph
+                            .git_store
+                            .read(cx)
+                            .repositories()
+                            .iter()
+                            .map(|(id, repository)| (*id, repository.read(cx).display_name()))
+                            .collect::<Vec<_>>();
+                        (repositories, graph.repo_id)
+                    });
+                    repositories.sort_by(|(_, left), (_, right)| left.cmp(right));
+                    let graph = graph.downgrade();
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        for (id, name) in repositories {
+                            let graph = graph.clone();
+                            menu = menu.toggleable_entry(
+                                name,
+                                id == current,
+                                IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    graph
+                                        .update(cx, |graph, cx| graph.set_repo_id(id, cx))
+                                        .log_err();
+                                },
+                            );
+                        }
+                        menu
+                    }))
+                }
+            })
+            .anchor(Anchor::TopLeft);
+
+        let branches_menu = PopoverMenu::new("git-graph-branches-menu")
+            .trigger(dropdown_trigger(
+                "git-graph-branches-trigger",
+                t!(
+                    "Branches: {branches}",
+                    branches = selection_label(&self.filter.branches)
+                ),
+            ))
+            .menu({
+                let graph = graph.clone();
+                move |window, cx| {
+                    let graph = graph.clone();
+                    // Stays open, so several branches can be picked in a row.
+                    Some(ContextMenu::build_persistent(
+                        window,
+                        cx,
+                        move |mut menu, _, cx| {
+                            let Some(graph_entity) = graph.upgrade() else {
+                                return menu;
+                            };
+                            let (selected, (local, remote), hide_remote) = {
+                                let graph = graph_entity.read(cx);
+                                (
+                                    graph.filter.branches.clone(),
+                                    graph.branch_names(cx),
+                                    graph.filter.hide_remote_branches,
+                                )
+                            };
+                            menu = menu.toggleable_entry(
+                                t!("Show All"),
+                                selected.is_empty(),
+                                IconPosition::Start,
+                                None,
+                                {
+                                    let graph = graph.clone();
+                                    move |_, cx| {
+                                        graph
+                                            .update(cx, |graph, cx| graph.show_all_branches(cx))
+                                            .log_err();
+                                    }
+                                },
+                            );
+                            let remote = if hide_remote { Vec::new() } else { remote };
+                            for (title, names) in [(t!("Local"), local), (t!("Remote"), remote)] {
+                                if names.is_empty() {
+                                    continue;
+                                }
+                                menu = menu.separator().header(title);
+                                for name in names {
+                                    let is_selected = selected.contains(&name);
+                                    let graph = graph.clone();
+                                    menu = menu.toggleable_entry(
+                                        name.clone(),
+                                        is_selected,
+                                        IconPosition::Start,
+                                        None,
+                                        move |_, cx| {
+                                            graph
+                                                .update(cx, |graph, cx| {
+                                                    graph.toggle_branch_filter(name.clone(), cx)
+                                                })
+                                                .log_err();
+                                        },
+                                    );
+                                }
+                            }
+                            menu
+                        },
+                    ))
+                }
+            })
+            .anchor(Anchor::TopLeft);
+
+        let authors_menu = PopoverMenu::new("git-graph-authors-menu")
+            .trigger(dropdown_trigger(
+                "git-graph-authors-trigger",
+                t!(
+                    "Authors: {authors}",
+                    authors = selection_label(&self.filter.authors)
+                ),
+            ))
+            .menu({
+                let graph = graph.clone();
+                move |window, cx| {
+                    let graph_entity = graph.upgrade()?;
+                    graph_entity.update(cx, |graph, cx| graph.ensure_authors_loaded(cx));
+                    let graph = graph.clone();
+                    Some(ContextMenu::build_persistent(
+                        window,
+                        cx,
+                        move |mut menu, _, cx| {
+                            let Some(graph_entity) = graph.upgrade() else {
+                                return menu;
+                            };
+                            let (selected, names, is_loaded, error) = {
+                                let graph = graph_entity.read(cx);
+                                (
+                                    graph.filter.authors.clone(),
+                                    graph.author_names.clone(),
+                                    graph.commit_authors.is_some(),
+                                    graph.authors_error.clone(),
+                                )
+                            };
+                            menu = menu.toggleable_entry(
+                                t!("Show All"),
+                                selected.is_empty(),
+                                IconPosition::Start,
+                                None,
+                                {
+                                    let graph = graph.clone();
+                                    move |_, cx| {
+                                        graph
+                                            .update(cx, |graph, cx| graph.show_all_authors(cx))
+                                            .log_err();
+                                    }
+                                },
+                            );
+                            menu = menu.separator();
+                            if let Some(error) = error {
+                                return menu.label(error);
+                            }
+                            if !is_loaded {
+                                return menu.label(t!(
+                                    "Loading the authors… Open this menu again in a moment."
+                                ));
+                            }
+                            for name in names {
+                                let is_selected = selected.contains(&name);
+                                let graph = graph.clone();
+                                menu = menu.toggleable_entry(
+                                    name.clone(),
+                                    is_selected,
+                                    IconPosition::Start,
+                                    None,
+                                    move |_, cx| {
+                                        graph
+                                            .update(cx, |graph, cx| {
+                                                graph.toggle_author_filter(name.clone(), cx)
+                                            })
+                                            .log_err();
+                                    },
+                                );
+                            }
+                            menu
+                        },
+                    ))
+                }
+            })
+            .anchor(Anchor::TopLeft);
+
+        h_flex()
+            .w_full()
+            .px_1p5()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(repository_menu)
+            .child(branches_menu)
+            .child(authors_menu)
+            .child(
+                Checkbox::new(
+                    "git-graph-show-remote-branches",
+                    ToggleState::from(!self.filter.hide_remote_branches),
+                )
+                .label(t!("Show Remote Branches"))
+                .label_size(LabelSize::Small)
+                .on_click(cx.listener(|this, state: &ToggleState, _, cx| {
+                    this.set_hide_remote_branches(!state.selected(), cx);
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .child(
+                        icon_button(
+                            "git-graph-open-terminal",
+                            IconName::Terminal,
+                            t!("Open a Terminal in This Repository"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_terminal(window, cx);
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "git-graph-fetch",
+                            IconName::CloudDownload,
+                            t!("Fetch from All Remotes"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(actions) = this.graph_actions(cx) {
+                                actions.fetch_all(window, cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        icon_button("git-graph-refresh", IconName::RotateCw, t!("Refresh"))
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    )
+                    .child(
+                        icon_button(
+                            "git-graph-repository-settings",
+                            IconName::Settings,
+                            t!("Repository Settings"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(actions) = this.graph_actions(cx) {
+                                open_repository_settings(actions, window, cx);
+                            }
+                        })),
                     ),
             )
     }
@@ -3507,6 +4989,17 @@ impl GitGraph {
             .and_then(|menu| menu.target_entry_index);
         let is_focused = self.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
+        let focused_branch = self
+            .focused_branch
+            .as_ref()
+            .map(|branch| branch.first_parents.clone());
+        let focused_commit = self.focused_commit;
+        let flash = self.flash_strength();
+        let stash_oids = self
+            .stashes
+            .iter()
+            .map(|stash| stash.oid)
+            .collect::<HashSet<_>>();
 
         gpui::canvas(
             move |_bounds, _window, _cx| {},
@@ -3551,6 +5044,49 @@ impl GitGraph {
                         }
                     }
 
+                    let flash_color = cx.theme().colors().text_accent;
+                    let focus_border_color = cx.theme().colors().border_focused;
+                    for (row_idx, row) in rows.iter().enumerate() {
+                        let flash_strength = flash
+                            .filter(|(sha, _)| *sha == row.data.sha)
+                            .map(|(_, strength)| strength);
+                        let is_focused_commit = focused_commit == Some(row.data.sha);
+                        if flash_strength.is_none() && !is_focused_commit {
+                            continue;
+                        }
+                        let row_y =
+                            bounds.origin.y + row_idx as f32 * row_height - vertical_scroll_offset;
+                        if let Some(strength) = flash_strength {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    point(bounds.origin.x, row_y),
+                                    gpui::size(bounds.size.width, row_height),
+                                ),
+                                flash_color.opacity(0.35 * strength),
+                            ));
+                        }
+                        if is_focused_commit {
+                            // The table draws the rest of the outline, so the whole row reads as one box.
+                            let border = px(1.);
+                            for edge in [
+                                Bounds::new(
+                                    point(bounds.origin.x, row_y),
+                                    gpui::size(bounds.size.width, border),
+                                ),
+                                Bounds::new(
+                                    point(bounds.origin.x, row_y + row_height - border),
+                                    gpui::size(bounds.size.width, border),
+                                ),
+                                Bounds::new(
+                                    point(bounds.origin.x, row_y),
+                                    gpui::size(border, row_height),
+                                ),
+                            ] {
+                                window.paint_quad(gpui::fill(edge, focus_border_color));
+                            }
+                        }
+                    }
+
                     for (row_idx, row) in rows.into_iter().enumerate() {
                         let row_color = accent_colors.color_for_index(row.color_idx as u32);
                         let row_y_center =
@@ -3558,15 +5094,47 @@ impl GitGraph {
                                 - vertical_scroll_offset;
 
                         let commit_x = lane_center_x(bounds, row.lane as f32);
+                        let radius = if focused_branch
+                            .as_ref()
+                            .is_some_and(|branch| branch.contains_key(&row.data.sha))
+                        {
+                            FOCUSED_BRANCH_COMMIT_CIRCLE_RADIUS
+                        } else {
+                            COMMIT_CIRCLE_RADIUS
+                        };
 
-                        draw_commit_circle(commit_x, row_y_center, row_color, window);
+                        if row.data.sha.is_zero() {
+                            draw_uncommitted_changes_marker(
+                                commit_x,
+                                row_y_center,
+                                radius,
+                                row_color,
+                                window,
+                            );
+                        } else if stash_oids.contains(&row.data.sha) {
+                            draw_stash_marker(commit_x, row_y_center, radius, row_color, window);
+                        } else {
+                            draw_commit_circle(commit_x, row_y_center, radius, row_color, window);
+                        }
                     }
 
                     paint_commit_lines(
                         bounds,
                         commit_lines.iter().map(|line| {
                             let color = accent_colors.color_for_index(line.color_idx as u32);
-                            (line.as_ref(), line.color_idx, color)
+                            let on_focused_branch = focused_branch.as_ref().is_some_and(|branch| {
+                                branch.get(&line.child) == Some(&Some(line.parent))
+                            });
+                            if on_focused_branch {
+                                (
+                                    line.as_ref(),
+                                    FOCUSED_BRANCH_LINE_LAYER + line.color_idx,
+                                    color,
+                                    FOCUSED_BRANCH_LINE_WIDTH,
+                                )
+                            } else {
+                                (line.as_ref(), line.color_idx, color, LINE_WIDTH)
+                            }
                         }),
                         first_visible_row,
                         row_height,
@@ -3639,6 +5207,12 @@ impl GitGraph {
 
         if let Some(focus_handle) = focus_handle {
             focus_handle.focus(window, cx);
+        }
+
+        if matches!(self.row_kind(entry_idx), RowKind::UncommittedChanges) {
+            self.focus_handle
+                .dispatch_action(&wu_actions::git::ViewUncommittedChanges, window, cx);
+            return;
         }
 
         self.select_entry(entry_idx, scroll_strategy, cx);
@@ -3731,29 +5305,8 @@ impl GitGraph {
 
                 (count, is_loading)
             }
-            AllCommitCount::NotLoaded => {
-                let (commit_count, is_loading) = if let Some(repository) = self.get_repository(cx) {
-                    repository.update(cx, |repository, cx| {
-                        // Start loading the graph data if we haven't started already
-                        let GraphDataResponse {
-                            commits,
-                            is_loading,
-                            error: _,
-                        } = repository.graph_data(
-                            self.log_source.clone(),
-                            self.log_order,
-                            0..usize::MAX,
-                            cx,
-                        );
-                        self.graph_data.add_commits(commits);
-                        (commits.len(), is_loading)
-                    })
-                } else {
-                    (0, false)
-                };
-
-                (commit_count, is_loading)
-            }
+            // Starts loading the graph data if it hasn't started already.
+            AllCommitCount::NotLoaded => self.rebuild_graph(cx),
         }
     }
 
@@ -3845,6 +5398,12 @@ impl GitGraph {
 
 impl Render for GitGraph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_focused_branch();
+        if self.flash_strength().is_some() {
+            window.request_animation_frame();
+        } else {
+            self.flashed_commit = None;
+        }
         // This happens when we changed branches, we should refresh our search as well
         if let QueryState::Pending(query) = &mut self.search_state.state {
             let query = std::mem::take(query);
@@ -3992,6 +5551,15 @@ impl Render for GitGraph {
                                 .context_menu
                                 .as_ref()
                                 .and_then(|menu| menu.target_entry_index);
+                            let focused_commit_row = self
+                                .focused_commit
+                                .and_then(|focused_commit| self.graph_data.row_for(focused_commit));
+                            let flashed_row = self.flash_strength().and_then(|(sha, strength)| {
+                                self.graph_data.row_for(sha).map(|row| (row, strength))
+                            });
+                            let flash_color = cx.theme().colors().text_accent;
+                            let focus_border_color = cx.theme().colors().border_focused;
+                            let graph_canvas_shown = !is_path_history && graph_visible;
                             let weak_self = cx.weak_entity();
                             let focus_handle = self.focus_handle.clone();
                             let table_focus_handle =
@@ -4055,6 +5623,20 @@ impl Render for GitGraph {
                                             is_hovered && !is_selected && !is_context_menu_target,
                                             |row| row.bg(hover_bg),
                                         )
+                                        .when_some(
+                                            flashed_row
+                                                .filter(|(flashed_row, _)| *flashed_row == index),
+                                            |row, (_, strength)| {
+                                                row.bg(flash_color.opacity(0.35 * strength))
+                                            },
+                                        )
+                                        .when(focused_commit_row == Some(index), |row| {
+                                            row.border_t_1()
+                                                .border_b_1()
+                                                .border_r_1()
+                                                .when(!graph_canvas_shown, |row| row.border_l_1())
+                                                .border_color(focus_border_color)
+                                        })
                                         .on_hover(move |&is_hovered, _, cx| {
                                             weak_for_hover
                                                 .update(cx, |this, cx| {
@@ -4171,10 +5753,15 @@ impl Render for GitGraph {
                         state.commit_ratio();
                     });
                 }))
-                .when(self.selected_entry_idx.is_some(), |this| {
-                    this.child(self.render_commit_view_resize_handle(window, cx))
-                        .child(self.render_commit_detail_panel(window, cx))
-                })
+                .when(
+                    self.selected_entry_idx.is_some_and(|row| {
+                        !matches!(self.row_kind(row), RowKind::UncommittedChanges)
+                    }),
+                    |this| {
+                        this.child(self.render_commit_view_resize_handle(window, cx))
+                            .child(self.render_commit_detail_panel(window, cx))
+                    },
+                )
         };
 
         div()
@@ -4202,6 +5789,11 @@ impl Render for GitGraph {
             .on_action(cx.listener(Self::scroll_down))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::toggle_changed_files_view))
+            .on_action(cx.listener(Self::go_to_current_commit))
+            .on_action(cx.listener(Self::go_to_newer_commit))
+            .on_action(cx.listener(Self::go_to_older_commit))
+            .on_action(cx.listener(Self::go_to_newer_fork_point))
+            .on_action(cx.listener(Self::go_to_older_fork_point))
             .on_action(cx.listener(Self::focus_next_tab_stop))
             .on_action(cx.listener(Self::focus_previous_tab_stop))
             .on_action(cx.listener(|this, _: &SelectNextMatch, _window, cx| {
@@ -4219,6 +5811,9 @@ impl Render for GitGraph {
             .child(
                 v_flex()
                     .size_full()
+                    .when(!matches!(self.log_source, LogSource::Path(_)), |this| {
+                        this.child(self.render_toolbar(cx))
+                    })
                     .child(self.render_search_bar(cx))
                     .child(div().flex_1().child(content)),
             )
@@ -5405,6 +7000,62 @@ mod tests {
         if let Err(error) = verify_all_invariants(&graph_data, &commits) {
             panic!("Graph invariant violation for linear commits:\n{}", error);
         }
+    }
+
+    #[test]
+    fn test_git_graph_branch_navigation_and_fork_points() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let [merge, feature_2, main_3, feature_1, main_2, other_1, main_1] =
+            std::array::from_fn(|_| Oid::random(&mut rng));
+        let commit = |sha: Oid, parents: SmallVec<[Oid; 1]>| {
+            Arc::new(InitialGraphCommitData {
+                sha,
+                parents,
+                ref_names: vec![],
+            })
+        };
+        let commits = vec![
+            commit(merge, smallvec![main_3, feature_2]),
+            commit(feature_2, smallvec![feature_1]),
+            commit(main_3, smallvec![main_2]),
+            commit(feature_1, smallvec![main_2]),
+            commit(main_2, smallvec![main_1]),
+            commit(other_1, smallvec![main_1]),
+            commit(main_1, smallvec![]),
+        ];
+        let mut graph_data = GraphData::new(8);
+        graph_data.add_commits(&commits);
+        let row = |oid: Oid| graph_data.row_for(oid).expect("commit is loaded");
+
+        assert_eq!(
+            graph_data.fork_points(merge),
+            vec![(main_2, 2), (main_1, 3)],
+            "the feature branch forks from main_2 and the other branch from main_1"
+        );
+
+        assert_eq!(graph_data.first_parent_row(row(merge)), Some(row(main_3)));
+        assert_eq!(
+            graph_data.newer_row_on_branch(row(main_2)),
+            Some(row(main_3)),
+            "newer stays on the lane of main"
+        );
+        assert_eq!(
+            graph_data.newer_row_on_branch(row(feature_2)),
+            Some(row(merge)),
+            "a branch tip steps into the commit that merged it"
+        );
+
+        let feature_branch = graph_data.lane_first_parents(row(feature_2));
+        assert_eq!(
+            feature_branch,
+            HashMap::from_iter([(feature_2, Some(feature_1)), (feature_1, Some(main_2))]),
+            "the feature lane ends with its curve into the commit it forked from"
+        );
+
+        let main_branch = graph_data.lane_first_parents(row(main_2));
+        let mut main_commits = main_branch.keys().copied().collect::<Vec<_>>();
+        main_commits.sort_by_key(|oid| row(*oid));
+        assert_eq!(main_commits, vec![merge, main_3, main_2, main_1]);
     }
 
     #[test]

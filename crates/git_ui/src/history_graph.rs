@@ -230,7 +230,7 @@ impl HistoryGraph {
                     }
                     let lines = indices.iter().map(|&ix| {
                         let ix = ix as usize;
-                        (this.graph.lines[ix].as_ref(), ix, color(ix))
+                        (this.graph.lines[ix].as_ref(), ix, color(ix), LINE_WIDTH)
                     });
                     // Start at the gutter instead of the Git Graph's padding.
                     let mut shifted = bounds;
