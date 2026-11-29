@@ -304,6 +304,7 @@ pub(crate) fn translated_setting_value(label: &str) -> Option<SharedString> {
         "Symbol" => tc!("setting value", "Symbol"),
         "SyntaxAware" => tc!("setting value", "Syntax Aware"),
         "System" => tc!("setting value", "System"),
+        "Tabs" => tc!("setting value", "Tabs"),
         "TerminalControlled" => tc!("setting value", "Terminal Controlled"),
         "Top" => tc!("setting value", "Top"),
         "TrackedFiles" => tc!("setting value", "Tracked Files"),

@@ -78,6 +78,30 @@ impl From<String> for WindowButtonLayoutContent {
     }
 }
 
+/// How the projects open in a window are shown in the title bar.
+#[derive(
+    Default,
+    Copy,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleBarProjectDisplay {
+    /// A tab for each project open in the window.
+    #[default]
+    Tabs,
+    /// Only the name of the project shown in the window.
+    Compact,
+}
+
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct TitleBarSettingsContent {
@@ -103,6 +127,10 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: true
     pub show_project_items: Option<bool>,
+    /// How the projects open in the window are shown in the title bar, next to the button that counts and lists them: a tab for each project, or only the name of the project shown.
+    ///
+    /// Default: tabs
+    pub project_display: Option<TitleBarProjectDisplay>,
     /// Whether to show the menus in the title bar.
     ///
     /// Default: false

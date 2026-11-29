@@ -627,6 +627,14 @@
     "show_worktree_name": true,
     // Whether to show the project host and name in the titlebar.
     "show_project_items": true,
+    // How the projects open in the window are shown in the titlebar, next to the
+    // button that counts and lists them.
+    //
+    // 1. A tab for each project:
+    //     "tabs"
+    // 2. Only the name of the project shown in the window:
+    //     "compact"
+    "project_display": "tabs",
     // Whether to show onboarding banners in the titlebar.
     "show_onboarding_banner": true,
     // Whether to show the menus in the titlebar.

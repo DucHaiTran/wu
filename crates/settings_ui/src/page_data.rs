@@ -3664,7 +3664,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn title_bar_section() -> [SettingsPageItem; 8] {
+    fn title_bar_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader(n!("Title Bar")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -3750,6 +3750,30 @@ fn window_and_layout_page() -> SettingsPage {
                             .title_bar
                             .get_or_insert_default()
                             .show_project_items = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Project Display"),
+                description: n!(
+                    "Show a tab for each project open in the window, or only the name of the project shown."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("title_bar.project_display"),
+                    pick: |settings_content| {
+                        settings_content
+                            .title_bar
+                            .as_ref()?
+                            .project_display
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .title_bar
+                            .get_or_insert_default()
+                            .project_display = value;
                     },
                 }),
                 metadata: None,

@@ -1,4 +1,8 @@
 {
+  "title_bar::ActivateProject": {
+    "description": "按项目标签页的顺序，切换到此窗口中打开的项目。",
+    "name": "激活项目"
+  },
   "title_bar::SimulateUpdateAvailable": {
     "description": "一个调试命令，模拟有可用的更新，用于测试更新横幅界面。",
     "name": "模拟有可用更新"

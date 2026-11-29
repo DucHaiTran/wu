@@ -1354,7 +1354,9 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .unzip();
 
                 let highlighted_match = HighlightedMatchWithPaths {
-                    prefix: None,
+                    prefix: key
+                        .host()
+                        .map(|host| SharedString::from(host.display_name())),
                     match_label: HighlightedMatch::join(match_labels.into_iter().flatten(), ", "),
                     paths: path_highlights,
                     active: is_active,
@@ -1437,7 +1439,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .min_w_0()
                                 .gap_2p5()
                                 .when(show_icon, |this| {
-                                    this.child(Icon::new(icon).color(Color::Muted))
+                                    this.child(Icon::new(icon).color(remote_icon_color(is_local)))
                                 })
                                 .child({
                                     let mut highlighted = highlighted_match;
@@ -1625,7 +1627,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .gap_2p5()
                                 .flex_grow_1()
                                 .when(show_icon, |this| {
-                                    this.child(Icon::new(icon).color(Color::Muted))
+                                    this.child(Icon::new(icon).color(remote_icon_color(is_local)))
                                 })
                                 .child({
                                     let mut highlighted = highlighted_match;
@@ -1972,6 +1974,15 @@ impl PickerDelegate for RecentProjectsDelegate {
                 )
                 .into_any(),
         )
+    }
+}
+
+/// Projects on another machine stand out, as they do in the title bar.
+fn remote_icon_color(is_local: bool) -> Color {
+    if is_local {
+        Color::Muted
+    } else {
+        Color::Accent
     }
 }
 

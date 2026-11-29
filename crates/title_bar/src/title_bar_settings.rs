@@ -1,5 +1,5 @@
 use gpui::WindowButtonLayout;
-use settings::{RegisterSetting, Settings, SettingsContent};
+use settings::{RegisterSetting, Settings, SettingsContent, TitleBarProjectDisplay};
 
 #[derive(Copy, Clone, Debug, RegisterSetting)]
 pub struct TitleBarSettings {
@@ -8,6 +8,7 @@ pub struct TitleBarSettings {
     pub show_branch_name: bool,
     pub show_worktree_name: bool,
     pub show_project_items: bool,
+    pub project_display: TitleBarProjectDisplay,
     pub show_menus: bool,
     pub button_layout: Option<WindowButtonLayout>,
 }
@@ -21,6 +22,7 @@ impl Settings for TitleBarSettings {
             show_branch_name: content.show_branch_name.unwrap(),
             show_worktree_name: content.show_worktree_name.unwrap(),
             show_project_items: content.show_project_items.unwrap(),
+            project_display: content.project_display.unwrap(),
             show_menus: content.show_menus.unwrap(),
             button_layout: content.button_layout.unwrap_or_default().into_layout(),
         }

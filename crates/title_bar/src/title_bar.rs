@@ -18,8 +18,8 @@ use crate::application_menu::{
 };
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, Styled, Subscription, WeakEntity, Window, actions, div,
+    Action, AnyElement, App, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, Styled, Subscription, WeakEntity, Window, actions, div,
 };
 use i18n::t;
 use onboarding_banner::OnboardingBanner;
@@ -28,7 +28,9 @@ use project::{
     trusted_worktrees::TrustedWorktrees,
 };
 use remote::RemoteConnectionOptions;
-use settings::Settings as _;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use settings::{Settings as _, TitleBarProjectDisplay};
 
 use std::path::Path;
 use theme::ActiveTheme;
@@ -78,6 +80,11 @@ actions!(
     ]
 );
 
+/// Switches to a project open in this window, by its place among the project tabs.
+#[derive(Clone, Deserialize, PartialEq, JsonSchema, Action)]
+#[action(namespace = title_bar)]
+pub struct ActivateProject(pub usize);
+
 pub fn init(cx: &mut App) {
     platform_title_bar::PlatformTitleBar::init(cx);
 
@@ -88,6 +95,23 @@ pub fn init(cx: &mut App) {
         let multi_workspace = workspace.multi_workspace().cloned();
         let item = cx.new(|cx| TitleBar::new("title-bar", workspace, multi_workspace, window, cx));
         workspace.set_titlebar_item(item.into(), window, cx);
+
+        workspace.register_action(|workspace, action: &ActivateProject, window, cx| {
+            let Some(multi_workspace) = workspace
+                .multi_workspace()
+                .and_then(|multi_workspace| multi_workspace.upgrade())
+            else {
+                return;
+            };
+            let key = multi_workspace
+                .read(cx)
+                .project_group_keys()
+                .into_iter()
+                .nth(action.0);
+            if let Some(key) = key {
+                recent_projects::switch_to_project_group(key, window, cx);
+            }
+        });
 
         workspace.register_action(|workspace, _: &SimulateUpdateAvailable, _window, cx| {
             if let Some(titlebar) = workspace
@@ -149,15 +173,39 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-fn project_group_name(key: &ProjectGroupKey) -> String {
-    let name = key
-        .path_list()
+fn project_group_full_name(key: &ProjectGroupKey) -> String {
+    key.path_list()
         .ordered_paths()
         .filter_map(|path| path.file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
-        .join(", ");
-    util::truncate_and_trailoff(&name, MAX_PROJECT_TAB_NAME_LENGTH)
+        .join(", ")
+}
+
+fn project_group_name(key: &ProjectGroupKey) -> String {
+    util::truncate_and_trailoff(&project_group_full_name(key), MAX_PROJECT_TAB_NAME_LENGTH)
+}
+
+/// Every project tab gets an icon, so that projects on another machine stand out by theirs.
+fn project_icon(host: Option<&RemoteConnectionOptions>) -> Icon {
+    let (icon, color) = match host {
+        Some(host) => (remote_project_kind(host).0, Color::Accent),
+        None => (IconName::Folder, Color::Muted),
+    };
+    Icon::new(icon).color(color).size(IconSize::XSmall)
+}
+
+fn remote_project_kind(host: &RemoteConnectionOptions) -> (IconName, SharedString) {
+    match host {
+        RemoteConnectionOptions::Ssh(_) => (IconName::Server, t!("Remote Project")),
+        RemoteConnectionOptions::Wsl(_) => (IconName::Linux, t!("Remote Project")),
+        RemoteConnectionOptions::Docker(_) => (IconName::Box, t!("Dev Container")),
+        #[cfg(any(test, feature = "test-support"))]
+        RemoteConnectionOptions::Mock(_) => (
+            IconName::Server,
+            SharedString::new_static("Mock Remote Project"),
+        ),
+    }
 }
 
 fn render_project_tab(
@@ -165,10 +213,17 @@ fn render_project_tab(
     key: ProjectGroupKey,
     activity: Option<AgentActivity>,
 ) -> impl IntoElement {
-    let mut tooltip_lines: Vec<String> = key
-        .path_list()
-        .ordered_paths()
-        .map(|path| path.to_string_lossy().into_owned())
+    let host = key.host();
+    let icon = project_icon(host.as_ref());
+    let name: SharedString = project_group_full_name(&key).into();
+    let mut tooltip_lines: Vec<String> = host
+        .iter()
+        .map(|host| format!("{}: {}", remote_project_kind(host).1, host.display_name()))
+        .chain(
+            key.path_list()
+                .ordered_paths()
+                .map(|path| path.to_string_lossy().into_owned()),
+        )
         .collect();
     if let Some(activity) = activity {
         tooltip_lines.push(match activity {
@@ -181,11 +236,8 @@ fn render_project_tab(
         .child(
             h_flex()
                 .gap_1()
-                .child(
-                    Label::new(project_group_name(&key))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
+                .child(icon)
+                .child(Label::new(project_group_name(&key)).size(LabelSize::Small))
                 .when_some(activity, |this, activity| {
                     this.child(Indicator::dot().color(match activity {
                         AgentActivity::Working => Color::Accent,
@@ -193,7 +245,14 @@ fn render_project_tab(
                     }))
                 }),
         )
-        .tooltip(Tooltip::text(tooltip))
+        .tooltip(move |_, cx| {
+            Tooltip::with_meta(
+                name.clone(),
+                Some(&ActivateProject(index)),
+                tooltip.clone(),
+                cx,
+            )
+        })
         .on_click(move |_, window, cx| {
             recent_projects::switch_to_project_group(key.clone(), window, cx)
         })
@@ -395,9 +454,18 @@ impl Render for TitleBar {
                         .when(render_project_items, |title_bar| {
                             title_bar
                                 .when(title_bar_settings.show_project_items, |title_bar| {
+                                    let projects = match title_bar_settings.project_display {
+                                        TitleBarProjectDisplay::Tabs => {
+                                            self.render_project_tabs(project_name, window, cx)
+                                        }
+                                        TitleBarProjectDisplay::Compact => self
+                                            .render_project_name(project_name, false, window, cx)
+                                            .into_any_element(),
+                                    };
                                     title_bar
+                                        .child(self.render_project_count(cx))
                                         .children(self.render_project_host(cx))
-                                        .child(self.render_project_tabs(project_name, window, cx))
+                                        .child(projects)
                                 })
                                 .when_some(
                                     repository.filter(|_| is_git_enabled),
@@ -640,20 +708,10 @@ impl TitleBar {
         let options = self.project.read(cx).remote_connection_options(cx)?;
         let host: SharedString = options.display_name().into();
 
-        let (nickname, tooltip_title, icon) = match options {
-            RemoteConnectionOptions::Ssh(options) => (
-                options.nickname.map(|nick| nick.into()),
-                t!("Remote Project"),
-                IconName::Server,
-            ),
-            RemoteConnectionOptions::Wsl(_) => (None, t!("Remote Project"), IconName::Linux),
-            RemoteConnectionOptions::Docker(_) => (None, t!("Dev Container"), IconName::Box),
-            #[cfg(any(test, feature = "test-support"))]
-            RemoteConnectionOptions::Mock(_) => (
-                None,
-                SharedString::new_static("Mock Remote Project"),
-                IconName::Server,
-            ),
+        let (icon, tooltip_title) = remote_project_kind(&options);
+        let nickname: Option<SharedString> = match options {
+            RemoteConnectionOptions::Ssh(options) => options.nickname.map(|nick| nick.into()),
+            _ => None,
         };
 
         let nickname = nickname.unwrap_or_else(|| host.clone());
@@ -801,16 +859,16 @@ impl TitleBar {
             multi_workspace.filter(|_| keys.len() > 1 && keys.contains(&active_key))
         else {
             return self
-                .render_project_name(active_name, window, cx)
+                .render_project_name(active_name, false, window, cx)
                 .into_any_element();
         };
 
         let colors = cx.theme().colors();
         let box_background = colors.element_background.opacity(0.5);
-        let current_background = colors.text.opacity(0.12);
-        let current_border = colors.border;
+        let current_background = colors.element_selected;
+        let current_border = colors.border_focused;
+        // The project count before the tabs lists the projects that don't fit.
         let mut other_tabs_left = MAX_PROJECT_TABS - 1;
-        let mut hidden_count = 0;
         let mut tabs = h_flex()
             .p_0p5()
             .mr_1()
@@ -824,7 +882,7 @@ impl TitleBar {
                     .border_1()
                     .border_color(current_border)
                     .bg(current_background)
-                    .child(self.render_project_name(active_name.clone(), window, cx));
+                    .child(self.render_project_name(active_name.clone(), true, window, cx));
                 tabs = tabs.child(draggable_project_tab(
                     index,
                     key,
@@ -832,9 +890,7 @@ impl TitleBar {
                     multi_workspace.downgrade(),
                     tab,
                 ));
-            } else if other_tabs_left == 0 {
-                hidden_count += 1;
-            } else {
+            } else if other_tabs_left > 0 {
                 other_tabs_left -= 1;
                 let roots = multi_workspace.read(cx).project_group_roots(&key, cx);
                 let activity = workspace::project_agent_activity(&roots, cx);
@@ -848,33 +904,122 @@ impl TitleBar {
                 ));
             }
         }
-        tabs.when(hidden_count > 0, |tabs| {
-            tabs.child(
-                Button::new("more_projects", format!("+{hidden_count}"))
-                    .label_size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(wu_actions::OpenRecent::default()), cx)
-                    })
-                    .tooltip(|_window, cx| {
-                        Tooltip::for_action(
-                            t!("More Open Projects"),
-                            &wu_actions::OpenRecent::default(),
-                            cx,
-                        )
-                    }),
-            )
-        })
-        .into_any_element()
+        tabs.into_any_element()
     }
 
+    /// Counts the projects open in this window, and lists them with the recent ones when clicked.
+    fn render_project_count(&self, cx: &mut Context<Self>) -> AnyElement {
+        let workspace = self.workspace.clone();
+        let multi_workspace = self.multi_workspace.as_ref().and_then(|mw| mw.upgrade());
+        let keys = multi_workspace
+            .as_ref()
+            .map(|mw| mw.read(cx).project_group_keys())
+            .unwrap_or_default();
+        let active_key = self.project.read(cx).project_group_key(cx);
+        let count = keys.len();
+        let remote_count = keys.iter().filter(|key| key.host().is_some()).count();
+
+        // Tells about agents in the other projects, which may not have a tab of their own.
+        let activities: Vec<AgentActivity> = multi_workspace
+            .as_ref()
+            .map(|multi_workspace| {
+                keys.iter()
+                    .filter(|key| **key != active_key)
+                    .filter_map(|key| {
+                        let roots = multi_workspace.read(cx).project_group_roots(key, cx);
+                        workspace::project_agent_activity(&roots, cx)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let activity = if activities.contains(&AgentActivity::NeedsInput) {
+            Some(AgentActivity::NeedsInput)
+        } else {
+            activities.first().copied()
+        };
+        let indicator = activity.map(|activity| {
+            Indicator::dot().color(match activity {
+                AgentActivity::Working => Color::Accent,
+                AgentActivity::NeedsInput => Color::Warning,
+            })
+        });
+
+        let focus_handle = workspace
+            .upgrade()
+            .map(|w| w.read(cx).focus_handle(cx))
+            .unwrap_or_else(|| cx.focus_handle());
+        let title = if count == 1 {
+            t!("1 project open in this window")
+        } else {
+            t!("{count} projects open in this window", count = count)
+        };
+
+        PopoverMenu::new("project-list-menu")
+            .menu(move |window, cx| {
+                Some(recent_projects::RecentProjects::popover(
+                    workspace.clone(),
+                    keys.clone(),
+                    None,
+                    focus_handle.clone(),
+                    window,
+                    cx,
+                ))
+            })
+            .trigger_with_tooltip(
+                ButtonLike::new("project_count")
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                IconWithIndicator::new(
+                                    Icon::new(IconName::FolderOpen)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                    indicator,
+                                )
+                                .indicator_border_color(Some(
+                                    cx.theme().colors().title_bar_background,
+                                )),
+                            )
+                            .child(Label::new(count.to_string()).size(LabelSize::Small))
+                            .when(remote_count > 0, |this| {
+                                this.child(
+                                    Icon::new(IconName::Server)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Accent),
+                                )
+                                .child(
+                                    Label::new(remote_count.to_string())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Accent),
+                                )
+                            })
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    ),
+                move |_window, cx| {
+                    Tooltip::for_action(title.clone(), &wu_actions::OpenRecent::default(), cx)
+                },
+            )
+            .anchor(gpui::Anchor::TopLeft)
+            .into_any_element()
+    }
+
+    /// With `show_icon`, the name gets the same icon as the project tabs around it.
     fn render_project_name(
         &self,
         name: Option<SharedString>,
+        show_icon: bool,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
+        let icon = show_icon
+            .then(|| project_icon(self.project.read(cx).remote_connection_options(cx).as_ref()));
 
         let is_project_selected = name.is_some();
 
@@ -911,6 +1056,7 @@ impl TitleBar {
                 Button::new("project_name_trigger", display_name)
                     .label_size(LabelSize::Small)
                     .tab_index(0isize)
+                    .when_some(icon, |this, icon| this.start_icon(icon))
                     .when(self.worktree_count(cx) > 1, |this| {
                         this.end_icon(
                             Icon::new(IconName::ChevronDown)

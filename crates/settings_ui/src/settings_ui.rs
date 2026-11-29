@@ -597,6 +597,7 @@ fn init_renderers(cx: &mut App) {
         .add_dropdown_renderer::<settings::OpencodePermissionDefault>()
         .add_dropdown_renderer::<settings::AntigravityPermissionDefault>()
         .add_dropdown_renderer::<settings::StatusStyle>()
+        .add_dropdown_renderer::<settings::TitleBarProjectDisplay>()
         .add_dropdown_renderer::<settings::GitPanelClickBehavior>()
         .add_dropdown_renderer::<settings::GitPanelHistoryStyle>()
         .add_dropdown_renderer::<settings::GitPanelSortBy>()
