@@ -41,10 +41,21 @@ fn product_version() -> String {
 const ICON_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../wu/resources/windows");
 const MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/manifest.xml");
 
+/// Builds with the `release-fast` profile share the dev channel with installed dev builds, so
+/// they get a name of their own, which Windows shows in the taskbar's menu for the app.
+fn is_release_fast_build() -> bool {
+    std::env::var_os("OUT_DIR").is_some_and(|out_dir| {
+        std::path::Path::new(&out_dir)
+            .components()
+            .any(|component| component.as_os_str() == "release-fast")
+    })
+}
+
 pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
     let channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
     let (icon_filename, product_name) = match channel {
         "stable" => ("app-icon.ico", "Wu"),
+        _ if is_release_fast_build() => ("app-icon-dev.ico", "Wu Fast R"),
         _ => ("app-icon-dev.ico", "Wu Dev"),
     };
     let icon = std::path::PathBuf::from(ICON_DIR).join(icon_filename);
