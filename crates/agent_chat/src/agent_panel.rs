@@ -243,7 +243,7 @@ pub(crate) fn continue_saved_chat(
     chat: SavedChatToContinue,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Task<()> {
     let SavedChatToContinue {
         kind,
         root,
@@ -326,7 +326,6 @@ pub(crate) fn continue_saved_chat(
                 }
             };
         })
-        .detach();
 }
 
 /// The name suggested for a copy of a chat. Like VS Code, a copy of a copy gets "-Fork" again.
@@ -447,7 +446,7 @@ fn open_wu_chat(
     id: SharedString,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Task<()> {
     let native = store.read(cx).sessions_metadata().find_map(|metadata| {
         (metadata.id == id.as_ref())
             .then(|| {
@@ -534,7 +533,6 @@ fn open_wu_chat(
                 }
             };
         })
-        .detach();
 }
 
 fn new_chat(
@@ -675,6 +673,8 @@ pub struct AgentPanel {
     external_roots: Vec<PathBuf>,
     external_load: Option<Task<()>>,
     external_listed_at: Option<Instant>,
+    /// Chats being opened, by Wu's or the agent's id.
+    opening_chats: HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -776,6 +776,7 @@ impl AgentPanel {
             external_roots: Vec::new(),
             external_load: None,
             external_listed_at: None,
+            opening_chats: HashSet::default(),
         };
         panel.reload_external_chats(cx);
         panel
@@ -848,7 +849,11 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        continue_saved_chat(
+        let key = chat.session.id.clone();
+        if !self.opening_chats.insert(key.clone()) {
+            return;
+        }
+        let opening = continue_saved_chat(
             self.store.clone(),
             self.workspace.clone(),
             SavedChatToContinue {
@@ -860,10 +865,29 @@ impl AgentPanel {
             window,
             cx,
         );
+        self.finish_opening(key, opening, cx);
     }
 
     fn open_session(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        open_wu_chat(self.store.clone(), self.workspace.clone(), id, window, cx);
+        let key = id.to_string();
+        if !self.opening_chats.insert(key.clone()) {
+            return;
+        }
+        let opening = open_wu_chat(self.store.clone(), self.workspace.clone(), id, window, cx);
+        self.finish_opening(key, opening, cx);
+    }
+
+    /// Opening a chat first checks where else it is open, which takes a moment. A double click,
+    /// or another click meanwhile, would otherwise ask about it twice and open it twice.
+    fn finish_opening(&mut self, key: String, opening: Task<()>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            opening.await;
+            this.update(cx, |this, _| {
+                this.opening_chats.remove(&key);
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn fork(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {

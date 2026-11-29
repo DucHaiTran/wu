@@ -242,7 +242,8 @@ impl PickerDelegate for SavedChatDelegate {
             },
             window,
             cx,
-        );
+        )
+        .detach();
         self.dismissed(window, cx);
     }
 
