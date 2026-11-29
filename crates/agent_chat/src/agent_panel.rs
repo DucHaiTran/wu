@@ -273,16 +273,18 @@ pub(crate) fn continue_saved_chat(
                                 Some(&t!(
                                     "Wu can stop it there and continue it here, so it stays one chat. Stopping it ends any reply being written there. Or Wu can continue in a copy and leave it open there."
                                 )),
+                                // The first button is the default, and Enter shouldn't stop the
+                                // chat in the other program.
                                 &[
+                                    PromptButton::cancel(t!("Cancel")),
                                     PromptButton::new(t!("Stop It There and Continue Here")),
                                     PromptButton::new(t!("Continue in a Copy")),
-                                    PromptButton::cancel(t!("Cancel")),
                                 ],
                                 cx,
                             )
                         })?;
                         match answer.await.ok() {
-                            Some(0) => {
+                            Some(1) => {
                                 store
                                     .update(cx, |store, cx| {
                                         store.close_elsewhere(kind, remote_host.clone(), open, cx)
@@ -290,7 +292,7 @@ pub(crate) fn continue_saved_chat(
                                     .await?;
                                 ContinueMode::Continue
                             }
-                            Some(1) => {
+                            Some(2) => {
                                 let Some(name) =
                                     ask_copy_name(&workspace, suggested_copy_name, cx).await?
                                 else {
@@ -480,23 +482,25 @@ fn open_wu_chat(
                                     Some(&t!(
                                         "Wu can stop it there and open it here, so it stays one chat. Stopping it ends any reply being written there. Or Wu can open a copy and leave it open there."
                                     )),
+                                    // The first button is the default, and Enter shouldn't stop
+                                    // the chat in the other program.
                                     &[
+                                        PromptButton::cancel(t!("Cancel")),
                                         PromptButton::new(t!("Stop It There and Open Here")),
                                         PromptButton::new(t!("Open a Copy")),
-                                        PromptButton::cancel(t!("Cancel")),
                                     ],
                                     cx,
                                 )
                             })?;
                             match answer.await.ok() {
-                                Some(0) => {
+                                Some(1) => {
                                     store
                                         .update(cx, |store, cx| {
                                             store.close_elsewhere(kind, remote_host, open, cx)
                                         })
                                         .await?;
                                 }
-                                Some(1) => {
+                                Some(2) => {
                                     let Some(name) =
                                         ask_copy_name(&workspace, suggested_copy_name, cx).await?
                                     else {
