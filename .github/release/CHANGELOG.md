@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
+## 1.5.6 - 2026-11-29
+
+- Hide the worktree and branch buttons in the title bar by default; show them again with `title_bar.show_worktree_name` and `title_bar.show_branch_name`.
+- Copy a repository's path or relative path from its menu in the Git panel.
+- Show the Git panel's Repositories section for a single repository too, so its menu stays reachable.
+
 ## 1.5.5 - 2026-11-29
 
 - Connect to SSH, WSL and Dev Container projects with the newest remote server already on the remote machine when no server matching Wu's version can be installed.
