@@ -2,6 +2,8 @@ use crate::{
     git_panel::{DiffTarget, GitStatusEntry},
     git_panel_settings::GitPanelSettings,
     git_status_icon,
+    staged_diff::StagedDiffHunkRenderer,
+    unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
@@ -196,6 +198,18 @@ impl SoloDiffView {
                 window,
                 cx,
             );
+            // The default hunk controls pick stage or unstage by what is already staged, which
+            // only the diff against the last commit knows: a diff of only the unstaged or only
+            // the staged changes would get no stage button.
+            match target {
+                DiffTarget::Unstaged => {
+                    editor.set_diff_hunk_renderer(Some(Arc::new(UnstagedDiffHunkRenderer)), cx)
+                }
+                DiffTarget::Staged => {
+                    editor.set_diff_hunk_renderer(Some(Arc::new(StagedDiffHunkRenderer)), cx)
+                }
+                DiffTarget::Uncommitted => {}
+            }
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_should_serialize(false, cx);
                 // The staged version changes by staging and unstaging, not by typing.
