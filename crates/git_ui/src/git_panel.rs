@@ -62,7 +62,7 @@ use notifications::status_toast::StatusToast;
 use panel::PanelHeader;
 use project::git_store::GitAccess;
 use project::{
-    Fs, Project, ProjectPath,
+    Fs, Project, ProjectPath, WorktreeId,
     git_store::{
         AbortableMerge, CommitDataState, GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
         pending_op,
@@ -79,7 +79,7 @@ use smallvec::SmallVec;
 use std::cell::Cell;
 use std::future::Future;
 use std::ops::{Range, RangeInclusive};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::{sync::Arc, time::Duration};
 use strum::IntoEnumIterator;
@@ -696,6 +696,9 @@ struct SerializedGitPanel {
     signoff_enabled: bool,
     #[serde(default)]
     commit_messages: BTreeMap<String, SerializedCommitMessage>,
+    /// Repositories closed in the panel, by their folder.
+    #[serde(default)]
+    closed_repositories: Vec<PathBuf>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -1457,6 +1460,8 @@ pub struct GitPanel {
     /// Files in each section, shown next to its title like VS Code's counts.
     section_counts: HashMap<Section, usize>,
     repositories_collapsed: bool,
+    /// Repositories hidden from the panel until they are reopened, by their folder.
+    closed_repositories: HashSet<PathBuf>,
     view_mode: GitPanelViewMode,
     tree_expanded_dirs: HashMap<TreeKey, bool>,
     projected_entries_by_path: HashMap<RepoPath, SmallVec<[ProjectedChangeEntry; 2]>>,
@@ -1634,6 +1639,10 @@ impl GitPanel {
         let initial_commit_message = active_draft
             .and_then(|draft| draft.message.clone())
             .unwrap_or_default();
+        let closed_repositories = serialized_panel
+            .as_ref()
+            .map(|panel| panel.closed_repositories.iter().cloned().collect())
+            .unwrap_or_default();
         let pending_commit_message_restores = serialized_panel
             .map(|panel| panel.commit_messages)
             .unwrap_or_default();
@@ -1728,9 +1737,13 @@ impl GitPanel {
                         true,
                     )
                     | GitStoreEvent::RepositoryAdded
-                    | GitStoreEvent::RepositoryRemoved(_)
-                    | GitStoreEvent::ActiveRepositoryChanged(_) => {
+                    | GitStoreEvent::RepositoryRemoved(_) => {
                         this.schedule_update(window, cx);
+                    }
+                    GitStoreEvent::ActiveRepositoryChanged(_) => {
+                        if !this.leave_closed_repository(cx) {
+                            this.schedule_update(window, cx);
+                        }
                     }
                     GitStoreEvent::GlobalConfigurationUpdated => {
                         this.git_access = None;
@@ -1767,6 +1780,7 @@ impl GitPanel {
                 collapsed_sections: HashSet::default(),
                 section_counts: HashMap::default(),
                 repositories_collapsed: false,
+                closed_repositories,
                 view_mode: GitPanelViewMode::from_settings(cx),
                 tree_expanded_dirs: HashMap::default(),
                 projected_entries_by_path: HashMap::default(),
@@ -2101,6 +2115,8 @@ impl GitPanel {
     fn serialize(&mut self, cx: &mut Context<Self>) {
         let signoff_enabled = self.signoff_enabled;
         let commit_messages = self.serialized_commit_messages(cx);
+        let mut closed_repositories = self.closed_repositories.iter().cloned().collect::<Vec<_>>();
+        closed_repositories.sort();
         let kvp = KeyValueStore::global(cx);
 
         self.pending_serialization = cx.spawn(async move |git_panel, cx| {
@@ -2127,6 +2143,7 @@ impl GitPanel {
                         serde_json::to_string(&SerializedGitPanel {
                             signoff_enabled,
                             commit_messages,
+                            closed_repositories,
                         })?,
                     )
                     .await?;
@@ -6666,6 +6683,7 @@ impl GitPanel {
         repositories.sort_by_cached_key(|repository| {
             let repository = repository.read(cx);
             (
+                self.is_closed_repository(repository),
                 repository.display_name().to_lowercase(),
                 repository.work_directory_abs_path.clone(),
             )
@@ -6725,8 +6743,37 @@ impl GitPanel {
         )
     }
 
-    fn render_repository_row(&self, repository: Entity<Repository>, cx: &App) -> AnyElement {
+    fn render_repository_row(
+        &self,
+        repository: Entity<Repository>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let is_active = self.active_repository.as_ref() == Some(&repository);
+        let is_closed = self.is_closed_repository(repository.read(cx));
+        let context_menu_repository = repository.clone();
+        let on_right_click = cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+            this.deploy_repository_context_menu(
+                context_menu_repository.clone(),
+                event.position,
+                window,
+                cx,
+            );
+            cx.stop_propagation();
+        });
+        let menu_repository = repository.clone();
+        let on_more_actions = cx.listener(move |this, event: &ClickEvent, window, cx| {
+            // The row itself makes the repository active or reopens it; the menu must not.
+            cx.stop_propagation();
+            this.deploy_repository_context_menu(
+                menu_repository.clone(),
+                event.position(),
+                window,
+                cx,
+            );
+        });
+        let reopen = cx.listener(|this, path: &PathBuf, _, cx| {
+            this.reopen_repository(path, cx);
+        });
         let snapshot = repository.read(cx);
         let name = snapshot.display_name();
         let path: SharedString = snapshot
@@ -6746,6 +6793,7 @@ impl GitPanel {
             });
         let change_count = snapshot.status_summary().count;
 
+        let closed_path = snapshot.work_directory_abs_path.to_path_buf();
         h_flex()
             .id(ElementId::NamedInteger("repository".into(), snapshot.id.0))
             .debug_selector(|| format!("repository-row-{name}"))
@@ -6756,9 +6804,11 @@ impl GitPanel {
             .pr_2()
             .gap_1p5()
             .cursor_pointer()
+            .when(is_closed, |this| this.opacity(0.5))
             .when(is_active, |this| {
                 this.bg(cx.theme().colors().ghost_element_selected)
             })
+            .on_mouse_down(MouseButton::Right, on_right_click)
             .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
             .child(
                 Icon::new(IconName::GitBranch)
@@ -6782,43 +6832,247 @@ impl GitPanel {
                             .truncate()
                     })),
             )
-            .when(change_count > 0, |this| {
+            .when(is_closed, |this| {
+                this.child(
+                    Label::new(t!("Closed"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            })
+            .when(change_count > 0 && !is_closed, |this| {
                 this.child(
                     Label::new(change_count.to_string())
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
             })
-            .child({
-                let workspace = self.workspace.clone();
-                let repository_id = snapshot.id;
+            .when(!is_closed, |this| {
+                this.child({
+                    let workspace = self.workspace.clone();
+                    let repository_id = snapshot.id;
+                    IconButton::new(
+                        ElementId::NamedInteger("repository-git-graph".into(), snapshot.id.0),
+                        IconName::GitGraph,
+                    )
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(t!("Open Git Graph")))
+                    .on_click(move |_, window, cx| {
+                        // The row itself makes the repository active; opening its graph must not.
+                        cx.stop_propagation();
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                crate::git_graph::open_for_repository(
+                                    workspace,
+                                    repository_id,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                    })
+                })
+            })
+            .child(
                 IconButton::new(
-                    ElementId::NamedInteger("repository-git-graph".into(), snapshot.id.0),
-                    IconName::GitGraph,
+                    ElementId::NamedInteger("repository-more-actions".into(), snapshot.id.0),
+                    IconName::Ellipsis,
                 )
                 .icon_size(IconSize::Small)
                 .icon_color(Color::Muted)
-                .tooltip(Tooltip::text(t!("Open Git Graph")))
-                .on_click(move |_, window, cx| {
-                    // The row itself makes the repository active; opening its graph must not.
-                    cx.stop_propagation();
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            crate::git_graph::open_for_repository(
-                                workspace,
-                                repository_id,
-                                window,
-                                cx,
-                            )
-                        })
-                        .log_err();
-                })
-            })
-            .tooltip(Tooltip::text(path))
-            .on_click(move |_, _, cx| {
-                repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+                .tooltip(Tooltip::text(t!("More Actions")))
+                .on_click(on_more_actions),
+            )
+            .map(|this| {
+                if is_closed {
+                    this.tooltip(Tooltip::text(t!(
+                        "Closed. Click to reopen {path}",
+                        path = path
+                    )))
+                    .on_click(move |_, window, cx| reopen(&closed_path, window, cx))
+                } else {
+                    this.tooltip(Tooltip::text(path)).on_click(move |_, _, cx| {
+                        repository
+                            .update(cx, |repository, cx| repository.set_as_active_repository(cx));
+                    })
+                }
             })
             .into_any_element()
+    }
+
+    fn is_closed_repository(&self, repository: &Repository) -> bool {
+        self.closed_repositories
+            .contains(repository.work_directory_abs_path.as_ref())
+    }
+
+    /// When a closed repository becomes the active one, such as by focusing one of its files,
+    /// makes an open one active instead. Returns whether it did.
+    fn leave_closed_repository(&mut self, cx: &mut Context<Self>) -> bool {
+        let git_store = self.project.read(cx).git_store().read(cx);
+        let Some(active) = git_store.active_repository() else {
+            return false;
+        };
+        if !self.is_closed_repository(active.read(cx)) {
+            return false;
+        }
+        let replacement = git_store
+            .repositories()
+            .values()
+            .find(|repository| !self.is_closed_repository(repository.read(cx)))
+            .cloned();
+        match replacement {
+            Some(replacement) => {
+                replacement.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn close_repository(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.closed_repositories.insert(path.to_path_buf());
+        self.leave_closed_repository(cx);
+        self.serialize(cx);
+        cx.notify();
+    }
+
+    fn reopen_repository(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.closed_repositories.remove(path) {
+            self.serialize(cx);
+        }
+        let repository = self
+            .project
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .find(|repository| repository.read(cx).work_directory_abs_path.as_ref() == path)
+            .cloned();
+        if let Some(repository) = repository {
+            repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        }
+        cx.notify();
+    }
+
+    fn remove_repository_folder(
+        &mut self,
+        worktree_id: WorktreeId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &t!("Remove {folder} from the project?", folder = folder),
+            Some(
+                t!("Its files stay on disk. Add the folder to the project again to bring it back.")
+                    .as_str(),
+            ),
+            &[
+                PromptButton::new(t!("Remove")),
+                PromptButton::cancel(t!("Cancel")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.closed_repositories.remove(&path);
+                this.serialize(cx);
+                this.project
+                    .update(cx, |project, cx| project.remove_worktree(worktree_id, cx));
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn deploy_repository_context_menu(
+        &mut self,
+        repository: Entity<Repository>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = repository.read(cx).work_directory_abs_path.to_path_buf();
+        let is_closed = self.is_closed_repository(repository.read(cx));
+        let project = self.project.read(cx);
+        let is_remote = project.is_via_remote_server();
+        // Only a repository that is a folder of the project can leave it on its own.
+        let worktree_id = project
+            .worktrees(cx)
+            .find(|worktree| worktree.read(cx).abs_path().as_ref() == path.as_path())
+            .map(|worktree| worktree.read(cx).id());
+        let open_label = if cfg!(target_os = "macos") {
+            t!("Open in Finder")
+        } else if cfg!(target_os = "windows") {
+            t!("Open in File Explorer")
+        } else {
+            t!("Open in File Manager")
+        };
+        let panel = cx.weak_entity();
+        let focus_handle = self.focus_handle.clone();
+        let context_menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            menu.context(focus_handle)
+                .item(
+                    ContextMenuEntry::new(open_label)
+                        // The folder is on the remote machine.
+                        .disabled(is_remote)
+                        .handler({
+                            let path = path.clone();
+                            move |_, cx| cx.open_with_system(&path)
+                        }),
+                )
+                .separator()
+                .map(|menu| {
+                    let panel = panel.clone();
+                    let path = path.clone();
+                    if is_closed {
+                        menu.entry(t!("Reopen Repository"), None, move |_, cx| {
+                            panel
+                                .update(cx, |panel, cx| panel.reopen_repository(&path, cx))
+                                .log_err();
+                        })
+                    } else {
+                        menu.entry(t!("Close Repository"), None, move |_, cx| {
+                            panel
+                                .update(cx, |panel, cx| panel.close_repository(&path, cx))
+                                .log_err();
+                        })
+                    }
+                })
+                .item(
+                    ContextMenuEntry::new(t!("Close Repository and Remove Folder from Project"))
+                        .disabled(worktree_id.is_none())
+                        .handler({
+                            let panel = panel.clone();
+                            let path = path.clone();
+                            move |window, cx| {
+                                let Some(worktree_id) = worktree_id else {
+                                    return;
+                                };
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        panel.remove_repository_folder(
+                                            worktree_id,
+                                            path.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .log_err();
+                            }
+                        }),
+                )
+        });
+        self.set_context_menu(context_menu, position, None, window, cx);
     }
 
     pub(crate) fn render_remote_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -13864,6 +14118,7 @@ mod tests {
             SerializedGitPanel {
                 signoff_enabled: false,
                 commit_messages: panel.serialized_commit_messages(cx),
+                closed_repositories: Vec::new(),
             }
         });
 
@@ -13907,6 +14162,7 @@ mod tests {
 
         let mismatched_serialized_panel = SerializedGitPanel {
             signoff_enabled: false,
+            closed_repositories: Vec::new(),
             commit_messages: BTreeMap::from_iter([(
                 path!("/root/other-project").to_string(),
                 SerializedCommitMessage {
