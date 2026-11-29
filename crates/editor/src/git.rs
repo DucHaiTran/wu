@@ -38,6 +38,13 @@ pub trait DiffHunkRenderer {
     fn render_hunk_as_staged(&self, status: &DiffHunkStatus, _cx: &App) -> bool {
         !status.has_secondary_hunk()
     }
+
+    /// Whether the controls go in the gutter, between the git diff strip and the line numbers,
+    /// rather than at the right end of the hunk's first line. In a split diff that is the column
+    /// between the two sides, where VS Code puts them.
+    fn controls_in_gutter(&self) -> bool {
+        false
+    }
 }
 
 pub struct DefaultDiffHunkRenderer;

@@ -2,14 +2,12 @@ use crate::{
     git_panel::{DiffTarget, GitStatusEntry},
     git_panel_settings::GitPanelSettings,
     git_status_icon,
-    staged_diff::StagedDiffHunkRenderer,
-    unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
-use buffer_diff::DiffHunkSecondaryStatus;
+use buffer_diff::{DiffHunkSecondaryStatus, DiffHunkStatus};
 use editor::{
-    DiffStyleControls, Direction, Editor, EditorEvent, EditorSettings, SplittableEditor,
-    ToggleSplitDiff,
+    DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent, EditorSettings,
+    SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
     file_status_label_color,
 };
@@ -24,6 +22,7 @@ use gpui::{
 use i18n::t;
 use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
+use project::project_settings::ProjectSettings;
 use project::{
     Project, ProjectPath,
     git_store::{Repository, RepositoryId},
@@ -34,7 +33,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{DiffStat, Divider, Tooltip, prelude::*};
+use ui::{DiffStat, Divider, IconButtonShape, Tooltip, prelude::*};
 use util::paths::{PathExt as _, PathStyle};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
@@ -198,25 +197,22 @@ impl SoloDiffView {
                 window,
                 cx,
             );
-            // The default hunk controls pick stage or unstage by what is already staged, which
-            // only the diff against the last commit knows: a diff of only the unstaged or only
-            // the staged changes would get no stage button.
-            match target {
-                DiffTarget::Unstaged => {
-                    editor.set_diff_hunk_renderer(Some(Arc::new(UnstagedDiffHunkRenderer)), cx)
-                }
-                DiffTarget::Staged => {
-                    editor.set_diff_hunk_renderer(Some(Arc::new(StagedDiffHunkRenderer)), cx)
-                }
-                DiffTarget::Uncommitted => {}
-            }
+            editor.set_diff_hunk_renderer(
+                Some(Arc::new(GutterDiffHunkRenderer {
+                    target,
+                    splittable: cx.weak_entity(),
+                })),
+                cx,
+            );
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_should_serialize(false, cx);
                 // The staged version changes by staging and unstaging, not by typing.
                 if target == DiffTarget::Staged {
                     editor.set_read_only(true);
                 }
-                editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
+                // Shown also with only the changes and their context, so the scrollbar still
+                // says where the changes are.
+                editor.set_allow_git_diff_scrollbar_markers(true, cx);
                 let snapshot = editor.snapshot(window, cx);
                 editor.go_to_hunk_before_or_after_position(
                     &snapshot,
@@ -326,9 +322,6 @@ impl SoloDiffView {
                 self.diff.clone(),
                 cx,
             );
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
-            });
         });
 
         self.showing_full_file = showing_full_file;
@@ -459,6 +452,132 @@ impl SoloDiffView {
                 })
         });
         task.detach_and_notify_err(workspace, window, cx);
+    }
+}
+
+/// Icon buttons for a hunk in the gutter column next to the line numbers, as in VS Code's diff
+/// editor: restore the hunk, and stage or unstage it.
+struct GutterDiffHunkRenderer {
+    target: DiffTarget,
+    splittable: WeakEntity<SplittableEditor>,
+}
+
+impl DiffHunkRenderer for GutterDiffHunkRenderer {
+    fn render_hunk_controls(
+        &self,
+        row: u32,
+        status: &DiffHunkStatus,
+        hunk_range: Range<editor::Anchor>,
+        is_created_file: bool,
+        _line_height: Pixels,
+        editor: &Entity<Editor>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        if !ProjectSettings::get_global(cx)
+            .git
+            .show_stage_restore_buttons
+        {
+            return Empty.into_any_element();
+        }
+        // A diff of only the unstaged or only the staged changes moves hunks one way; the diff
+        // against the last commit goes by what is already staged.
+        let stage = match self.target {
+            DiffTarget::Unstaged => true,
+            DiffTarget::Staged => false,
+            DiffTarget::Uncommitted => status.has_secondary_hunk(),
+        };
+        // Restoring a staged hunk would rewrite the file on disk.
+        let can_restore = self.target != DiffTarget::Staged;
+        // Between the two sides of a split diff, the arrow says the old side replaces the new one.
+        let restore_icon = if self
+            .splittable
+            .upgrade()
+            .is_some_and(|splittable| splittable.read(cx).is_split())
+        {
+            IconName::ArrowRight
+        } else {
+            IconName::Undo
+        };
+        let focus_handle = editor.focus_handle(cx);
+        let (stage_icon, stage_label) = if stage {
+            (IconName::Plus, t!("Stage Hunk"))
+        } else {
+            (IconName::Dash, t!("Unstage Hunk"))
+        };
+
+        v_flex()
+            .p_px()
+            .gap_px()
+            .rounded_sm()
+            .border_1()
+            .border_color(cx.theme().colors().border_variant)
+            .bg(cx.theme().colors().editor_background)
+            .shadow_sm()
+            .block_mouse_except_scroll()
+            .when(can_restore, |this| {
+                let editor = editor.clone();
+                let hunk_range = hunk_range.clone();
+                let focus_handle = focus_handle.clone();
+                this.child(
+                    IconButton::new(("restore-hunk", row as u64), restore_icon)
+                        .icon_size(IconSize::XSmall)
+                        .shape(IconButtonShape::Square)
+                        .disabled(is_created_file)
+                        .tooltip(move |_, cx| {
+                            Tooltip::for_action_in(t!("Restore Hunk"), &Restore, &focus_handle, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            editor.update(cx, |editor, cx| {
+                                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                                let hunks: Vec<_> = editor
+                                    .diff_hunks_in_ranges(
+                                        std::slice::from_ref(&hunk_range),
+                                        &snapshot,
+                                    )
+                                    .collect();
+                                if !hunks.is_empty() {
+                                    editor.apply_restore(hunks, window, cx);
+                                }
+                            });
+                        }),
+                )
+            })
+            .child({
+                let editor = editor.clone();
+                let anchor = hunk_range.start;
+                IconButton::new(("stage-hunk", row as u64), stage_icon)
+                    .icon_size(IconSize::XSmall)
+                    .shape(IconButtonShape::Square)
+                    .tooltip(move |_, cx| {
+                        Tooltip::for_action_in(
+                            stage_label.clone(),
+                            &ToggleStaged,
+                            &focus_handle,
+                            cx,
+                        )
+                    })
+                    .on_click(move |_, window, cx| {
+                        editor.update(cx, |editor, cx| {
+                            editor.stage_or_unstage_diff_hunks(
+                                stage,
+                                vec![anchor..anchor],
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+            })
+            .into_any_element()
+    }
+
+    fn render_hunk_as_staged(&self, status: &DiffHunkStatus, _cx: &App) -> bool {
+        // Only the diff against the last commit has staged and unstaged hunks to tell apart.
+        self.target == DiffTarget::Uncommitted && !status.has_secondary_hunk()
+    }
+
+    fn controls_in_gutter(&self) -> bool {
+        true
     }
 }
 

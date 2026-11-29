@@ -47,9 +47,12 @@ impl EditorElement {
             .find(|(_, bounds)| bounds.contains(&event.position))
             .map(|(row, _)| *row);
 
+        // Controls in the gutter have to stay while the pointer crosses the line numbers to them.
+        let hunk_hovered =
+            text_hovered || (gutter_hovered && editor.diff_hunk_renderer().controls_in_gutter());
         let hovered_diff_hunk_row = if let Some(control_row) = hovered_diff_control {
             Some(control_row)
-        } else if text_hovered {
+        } else if hunk_hovered {
             let current_row = valid_point.row();
             position_map.display_hunks.iter().find_map(|(hunk, _)| {
                 if let DisplayDiffHunk::Unfolded {

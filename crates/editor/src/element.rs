@@ -4633,6 +4633,7 @@ impl EditorElement {
         row_range: Range<DisplayRow>,
         row_infos: &[RowInfo],
         text_hitbox: &Hitbox,
+        gutter_hitbox: &Hitbox,
         newest_cursor_row: Option<DisplayRow>,
         line_height: Pixels,
         right_margin: Pixels,
@@ -4645,6 +4646,7 @@ impl EditorElement {
         cx: &mut App,
     ) -> (Vec<AnyElement>, Vec<(DisplayRow, Bounds<Pixels>)>) {
         let diff_hunk_renderer = editor.read(cx).diff_hunk_renderer();
+        let controls_in_gutter = diff_hunk_renderer.controls_in_gutter();
         let hovered_diff_hunk_row = editor.read(cx).hovered_diff_hunk_row;
         let sticky_top = text_hitbox.bounds.top() + sticky_header_height;
 
@@ -4726,16 +4728,30 @@ impl EditorElement {
                         window,
                         cx,
                     );
-                    let size =
-                        element.layout_as_root(size(px(100.0), line_height).into(), window, cx);
+                    let (x, control_size) = if controls_in_gutter {
+                        let control_size = element.layout_as_root(
+                            size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                            window,
+                            cx,
+                        );
+                        let x = gutter_hitbox.bounds.left()
+                            + Self::gutter_strip_width(line_height, cx)
+                            + px(1.);
+                        (x, control_size)
+                    } else {
+                        let control_size =
+                            element.layout_as_root(size(px(100.0), line_height).into(), window, cx);
+                        let x = text_hitbox.bounds.right()
+                            - right_margin
+                            - px(10.)
+                            - control_size.width;
+                        if x < text_hitbox.bounds.left() {
+                            continue;
+                        }
+                        (x, control_size)
+                    };
 
-                    let x = text_hitbox.bounds.right() - right_margin - px(10.) - size.width;
-
-                    if x < text_hitbox.bounds.left() {
-                        continue;
-                    }
-
-                    let bounds = Bounds::new(gpui::Point::new(x, y), size);
+                    let bounds = Bounds::new(gpui::Point::new(x, y), control_size);
                     control_bounds.push((display_row_range.start, bounds));
 
                     window.with_absolute_element_offset(gpui::Point::new(x, y), |window| {
@@ -5760,7 +5776,6 @@ impl EditorElement {
                 self.paint_inline_diagnostics(layout, window, cx);
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
-                self.paint_diff_hunk_controls(layout, window, cx);
                 window.with_element_namespace("crease_trailers", |window| {
                     for trailer in layout.crease_trailers.iter_mut().flatten() {
                         trailer.element.paint(window, cx);
@@ -6180,7 +6195,7 @@ impl EditorElement {
                 color: *color,
             })
             .collect_vec();
-        scrollbar_layout.marker_quads_for_ranges(cursor_ranges, None)
+        scrollbar_layout.marker_quads_for_ranges(cursor_ranges, MarkerLane::Line)
     }
 
     fn refresh_slow_scrollbar_markers(
@@ -6195,6 +6210,13 @@ impl EditorElement {
             let scrollbar_settings = EditorSettings::get_global(cx).scrollbar;
             let show_git_diff_markers = scrollbar_settings.git_diff
                 && (is_singleton || editor.allow_git_diff_scrollbar_markers);
+            // In a diff view the changes are what the scrollbar is for, so they get its whole
+            // width, like the overview ruler of VS Code's diff editor.
+            let git_diff_lane = if !is_singleton && editor.allow_git_diff_scrollbar_markers {
+                MarkerLane::Wide
+            } else {
+                MarkerLane::Column(0)
+            };
             if !is_singleton && !show_git_diff_markers {
                 editor.scrollbar_marker_state.dirty = true;
                 editor.scrollbar_marker_state.markers = Default::default();
@@ -6255,7 +6277,7 @@ impl EditorElement {
 
                                 marker_quads.extend(
                                     scrollbar_layout
-                                        .marker_quads_for_ranges(marker_row_ranges, Some(0)),
+                                        .marker_quads_for_ranges(marker_row_ranges, git_diff_lane),
                                 );
                             }
 
@@ -6293,10 +6315,10 @@ impl EditorElement {
                                             color,
                                         }
                                     });
-                                    marker_quads.extend(
-                                        scrollbar_layout
-                                            .marker_quads_for_ranges(marker_row_ranges, Some(1)),
-                                    );
+                                    marker_quads.extend(scrollbar_layout.marker_quads_for_ranges(
+                                        marker_row_ranges,
+                                        MarkerLane::Column(1),
+                                    ));
                                 }
                             }
 
@@ -6357,10 +6379,10 @@ impl EditorElement {
                                         color,
                                     }
                                 });
-                                marker_quads.extend(
-                                    scrollbar_layout
-                                        .marker_quads_for_ranges(marker_row_ranges, Some(2)),
-                                );
+                                marker_quads.extend(scrollbar_layout.marker_quads_for_ranges(
+                                    marker_row_ranges,
+                                    MarkerLane::Column(2),
+                                ));
                             }
 
                             Arc::from(marker_quads)
@@ -9681,6 +9703,7 @@ impl Element for EditorElement {
                                 start_row..end_row,
                                 &row_infos,
                                 &text_hitbox,
+                                &gutter_hitbox,
                                 current_selection_head,
                                 line_height,
                                 right_margin,
@@ -9865,6 +9888,9 @@ impl Element for EditorElement {
                             self.paint_gutter_highlights(layout, window, cx);
                             self.paint_gutter_indicators(layout, window, cx);
                         }
+
+                        // After the gutter, since the controls may sit in it.
+                        self.paint_diff_hunk_controls(layout, window, cx);
 
                         if !layout.blocks.is_empty() {
                             window.with_element_namespace("blocks", |window| {
@@ -10138,6 +10164,17 @@ impl EditorScrollbars {
     }
 }
 
+/// Where markers go across the scrollbar.
+#[derive(Clone, Copy)]
+enum MarkerLane {
+    /// One of three side-by-side columns, as tall as the rows marked.
+    Column(usize),
+    /// The whole width, as tall as the rows marked.
+    Wide,
+    /// The whole width, one line high.
+    Line,
+}
+
 #[derive(Clone)]
 struct ScrollbarLayout {
     hitbox: Hitbox,
@@ -10312,25 +10349,36 @@ impl ScrollbarLayout {
     fn marker_quads_for_ranges(
         &self,
         row_ranges: impl IntoIterator<Item = ColoredRange<DisplayRow>>,
-        column: Option<usize>,
+        lane: MarkerLane,
     ) -> Vec<PaintQuad> {
         struct MinMax {
             min: Pixels,
             max: Pixels,
         }
-        let (x_range, height_limit) = if let Some(column) = column {
-            let column_width = ((self.hitbox.size.width - Self::BORDER_WIDTH) / 3.0).floor();
-            let start = Self::BORDER_WIDTH + (column as f32 * column_width);
-            let end = start + column_width;
-            (
-                Range { start, end },
+        let (x_range, height_limit) = match lane {
+            MarkerLane::Column(column) => {
+                let column_width = ((self.hitbox.size.width - Self::BORDER_WIDTH) / 3.0).floor();
+                let start = Self::BORDER_WIDTH + (column as f32 * column_width);
+                let end = start + column_width;
+                (
+                    Range { start, end },
+                    MinMax {
+                        min: Self::MIN_MARKER_HEIGHT,
+                        max: px(f32::MAX),
+                    },
+                )
+            }
+            MarkerLane::Wide => (
+                Range {
+                    start: Self::BORDER_WIDTH,
+                    end: self.hitbox.size.width,
+                },
                 MinMax {
                     min: Self::MIN_MARKER_HEIGHT,
                     max: px(f32::MAX),
                 },
-            )
-        } else {
-            (
+            ),
+            MarkerLane::Line => (
                 Range {
                     start: Self::BORDER_WIDTH,
                     end: self.hitbox.size.width,
@@ -10339,7 +10387,7 @@ impl ScrollbarLayout {
                     min: Self::LINE_MARKER_HEIGHT,
                     max: Self::LINE_MARKER_HEIGHT,
                 },
-            )
+            ),
         };
 
         let row_to_y = |row: DisplayRow| row.as_f64() as f32 * self.text_unit_size;
