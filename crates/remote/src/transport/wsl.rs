@@ -24,9 +24,10 @@ use std::{
 };
 
 use util::{
+    ResultExt as _,
     command::Stdio,
     paths::{PathStyle, RemotePathBuf},
-    rel_path::RelPath,
+    rel_path::{RelPath, RelPathBuf},
     shell::{Shell, ShellKind},
     shell_builder::ShellBuilder,
 };
@@ -249,6 +250,58 @@ impl WslRemoteConnection {
             return Ok(dst_path.into());
         }
 
+        match self
+            .install_server_binary(delegate, release_channel, &dst_path, cx)
+            .await
+        {
+            Ok(()) => Ok(dst_path.into()),
+            Err(error) => {
+                let Some(installed) = self.newest_installed_server_binary().await else {
+                    return Err(error);
+                };
+                super::report_earlier_server(
+                    delegate.as_ref(),
+                    &binary_name,
+                    &installed.display(PathStyle::Unix),
+                    &error,
+                    cx,
+                );
+                Ok(installed.into())
+            }
+        }
+    }
+
+    /// The newest remote server that any version of Wu left in the distribution and that still runs.
+    async fn newest_installed_server_binary(&self) -> Option<RelPathBuf> {
+        let directory = paths::remote_server_dir_relative();
+        let ls = self.shell_kind.prepend_command_prefix("ls");
+        let listing = self
+            .run_wsl_command_with_output(&ls, &["-1", &directory.display(PathStyle::Unix)])
+            .await
+            .log_err()?;
+        for name in super::installed_server_binaries(&listing) {
+            let Ok(name) = RelPath::from_unix_str(name) else {
+                continue;
+            };
+            let path = directory.join(name);
+            let runs = self
+                .run_wsl_command(&path.display(PathStyle::Unix), &["version"])
+                .await
+                .is_ok();
+            if runs {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    async fn install_server_binary(
+        &self,
+        delegate: &Arc<dyn RemoteClientDelegate>,
+        release_channel: ReleaseChannel,
+        dst_path: &RelPath,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
         let wanted_version = match release_channel {
             ReleaseChannel::Dev => None,
             _ => Some(cx.update(|cx| AppVersion::global(cx))),
@@ -263,13 +316,13 @@ impl WslRemoteConnection {
             dst_path.display(PathStyle::Unix),
             std::process::id()
         );
-        let tmp_path = RelPath::from_unix_str(&tmp_path).unwrap();
+        let tmp_path =
+            RelPath::from_unix_str(&tmp_path).context("invalid remote server upload path")?;
 
-        self.upload_file(&src_path, &tmp_path, delegate, cx).await?;
-        self.extract_and_install(&tmp_path, &dst_path, delegate, cx)
+        self.upload_file(&src_path, tmp_path, delegate, cx).await?;
+        self.extract_and_install(tmp_path, dst_path, delegate, cx)
             .await?;
-
-        Ok(dst_path.into())
+        Ok(())
     }
 
     async fn upload_file(

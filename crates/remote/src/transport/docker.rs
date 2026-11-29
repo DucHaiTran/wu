@@ -17,8 +17,9 @@ use util::command::Stdio;
 use util::redact::{is_valid_environment_name, redact_command};
 use util::shell::ShellKind;
 use util::{
+    ResultExt as _,
     paths::{PathStyle, RemotePathBuf},
-    rel_path::RelPath,
+    rel_path::{RelPath, RelPathBuf},
 };
 
 use futures::channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
@@ -203,10 +204,6 @@ impl DockerExecConnection {
         remote_dir_for_server: &str,
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
-        let remote_platform = self
-            .remote_platform
-            .context("No remote platform defined; cannot proceed.")?;
-
         let version_str = match release_channel {
             ReleaseChannel::Dev => "build".to_string(),
             _ => version.to_string(),
@@ -231,7 +228,9 @@ impl DockerExecConnection {
             .is_ok();
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(
-            &remote_platform,
+            &self
+                .remote_platform
+                .context("No remote platform defined; cannot proceed.")?,
             delegate.as_ref(),
             binary_exists_on_server,
             cx,
@@ -266,6 +265,85 @@ impl DockerExecConnection {
             return Ok(dst_path.into());
         }
 
+        match self
+            .install_server_binary(
+                delegate,
+                release_channel,
+                &binary_name,
+                &dst_path,
+                remote_dir_for_server,
+                cx,
+            )
+            .await
+        {
+            Ok(()) => Ok(dst_path.into()),
+            Err(error) => {
+                let Some(installed) = self
+                    .newest_installed_server_binary(remote_dir_for_server)
+                    .await
+                else {
+                    return Err(error);
+                };
+                super::report_earlier_server(
+                    delegate.as_ref(),
+                    &binary_name,
+                    &installed.display(self.path_style()),
+                    &error,
+                    cx,
+                );
+                Ok(installed.into())
+            }
+        }
+    }
+
+    /// The newest remote server that any version of Wu left in the container and that still runs.
+    async fn newest_installed_server_binary(
+        &self,
+        remote_dir_for_server: &str,
+    ) -> Option<RelPathBuf> {
+        let directory = paths::remote_server_dir_relative();
+        let listing = self
+            .run_docker_exec(
+                "ls",
+                Some(remote_dir_for_server),
+                &Default::default(),
+                &["-1", directory.display(self.path_style()).as_ref()],
+            )
+            .await
+            .log_err()?;
+        for name in super::installed_server_binaries(&listing) {
+            let Ok(name) = RelPath::from_unix_str(name) else {
+                continue;
+            };
+            let path = directory.join(name);
+            let runs = self
+                .run_docker_exec(
+                    &path.display(self.path_style()),
+                    Some(remote_dir_for_server),
+                    &Default::default(),
+                    &["version"],
+                )
+                .await
+                .is_ok();
+            if runs {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    async fn install_server_binary(
+        &self,
+        delegate: &Arc<dyn RemoteClientDelegate>,
+        release_channel: ReleaseChannel,
+        binary_name: &str,
+        dst_path: &RelPath,
+        remote_dir_for_server: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let remote_platform = self
+            .remote_platform
+            .context("No remote platform defined; cannot proceed.")?;
         let wanted_version = cx.update(|cx| match release_channel {
             ReleaseChannel::Dev => {
                 anyhow::bail!(
@@ -295,15 +373,15 @@ impl DockerExecConnection {
             {
                 Ok(_) => {
                     self.extract_server_binary(
-                        &dst_path,
+                        dst_path,
                         &tmp_path_gz,
-                        &remote_dir_for_server,
+                        remote_dir_for_server,
                         delegate,
                         cx,
                     )
                     .await
                     .context("extracting server binary")?;
-                    return Ok(dst_path.into());
+                    return Ok(());
                 }
                 Err(e) => {
                     log::error!(
@@ -326,16 +404,10 @@ impl DockerExecConnection {
         )
         .await
         .context("uploading server binary")?;
-        self.extract_server_binary(
-            &dst_path,
-            &tmp_path_gz,
-            &remote_dir_for_server,
-            delegate,
-            cx,
-        )
-        .await
-        .context("extracting server binary")?;
-        Ok(dst_path.into())
+        self.extract_server_binary(dst_path, &tmp_path_gz, remote_dir_for_server, delegate, cx)
+            .await
+            .context("extracting server binary")?;
+        Ok(())
     }
 
     async fn docker_user_home_dir(&self) -> Result<String> {

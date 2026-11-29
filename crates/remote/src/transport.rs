@@ -55,6 +55,49 @@ fn parse_platform(output: &str) -> Result<RemotePlatform> {
     Ok(RemotePlatform { os, arch })
 }
 
+/// The remote servers that versions of Wu left in the remote server folder, newest first, from a
+/// listing of the folder's file names.
+///
+/// Versions of this fork have no release to download their own server from, and a server left
+/// by an earlier version still works as long as the protocol between them hasn't changed.
+pub(crate) fn installed_server_binaries(listing: &str) -> Vec<&str> {
+    let mut servers: Vec<(Option<semver::Version>, &str)> = listing
+        .lines()
+        .map(str::trim)
+        .filter_map(|name| {
+            let (_channel, version) = name
+                .strip_suffix(".exe")
+                .unwrap_or(name)
+                .strip_prefix("wu-remote-server-")?
+                .split_once('-')?;
+            // Development builds are named "build" instead of a version, so they come last.
+            if version == "build" {
+                return Some((None, name));
+            }
+            // Servers still being downloaded or uploaded have more after their version.
+            let version = semver::Version::parse(version).ok()?;
+            (version.pre.is_empty() && version.build.is_empty()).then_some((Some(version), name))
+        })
+        .collect();
+    servers.sort_by(|left, right| right.0.cmp(&left.0));
+    servers.into_iter().map(|(_, name)| name).collect()
+}
+
+/// Tells that an earlier server stands in for one that couldn't be installed.
+pub(crate) fn report_earlier_server(
+    delegate: &dyn crate::RemoteClientDelegate,
+    wanted: &str,
+    installed: &str,
+    error: &anyhow::Error,
+    cx: &mut AsyncApp,
+) {
+    log::warn!("couldn't install {wanted} ({error:#}), using {installed} from the host instead");
+    delegate.set_status(
+        Some(i18n::t!("Using an earlier remote server found on the host").as_str()),
+        cx,
+    );
+}
+
 /// The command (program + args) used to read a remote host's OS version, given
 /// its detected OS.
 ///
@@ -476,6 +519,26 @@ async fn which(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_servers_come_newest_first_without_unfinished_downloads() {
+        let listing = "wu-remote-server-dev-build\n\
+            wu-remote-server-stable-1.5.0\r\n\
+            wu-remote-server-stable-1.5.10.exe\n\
+            wu-remote-server-stable-1.5.4-download-1234.gz\n\
+            wu-remote-server-stable-1.5.3.5678.gz\n\
+            download-1234-remote_server.gz\n\
+            wu-remote-server-stable-1.5.2\n";
+        assert_eq!(
+            installed_server_binaries(listing),
+            [
+                "wu-remote-server-stable-1.5.10.exe",
+                "wu-remote-server-stable-1.5.2",
+                "wu-remote-server-stable-1.5.0",
+                "wu-remote-server-dev-build",
+            ]
+        );
+    }
 
     #[test]
     fn test_parse_platform() {

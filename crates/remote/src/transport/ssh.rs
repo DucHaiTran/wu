@@ -31,8 +31,9 @@ use std::{
 use tempfile::TempDir;
 use util::command::{Child, Stdio};
 use util::{
+    ResultExt as _,
     paths::{PathStyle, RemotePathBuf},
-    rel_path::RelPath,
+    rel_path::{RelPath, RelPathBuf},
     shell::ShellKind,
 };
 
@@ -893,6 +894,76 @@ impl SshRemoteConnection {
             return Ok(dst_path.into());
         }
 
+        match self
+            .install_server_binary(delegate, release_channel, &binary_name, &dst_path, cx)
+            .await
+        {
+            Ok(()) => Ok(dst_path.into()),
+            Err(error) => {
+                let Some(installed) = self.newest_installed_server_binary().await else {
+                    return Err(error);
+                };
+                super::report_earlier_server(
+                    delegate.as_ref(),
+                    &binary_name,
+                    &installed.display(self.path_style()),
+                    &error,
+                    cx,
+                );
+                Ok(installed.into())
+            }
+        }
+    }
+
+    /// The newest remote server that any version of Wu left on the host and that still runs.
+    async fn newest_installed_server_binary(&self) -> Option<RelPathBuf> {
+        let directory = remote_server_dir_relative();
+        let directory_name = directory.display(self.path_style());
+        let (program, list_names) = match self.ssh_shell_kind {
+            ShellKind::PowerShell | ShellKind::Pwsh => ("Get-ChildItem", "-Name"),
+            ShellKind::Cmd => ("dir", "/b"),
+            _ => ("ls", "-1"),
+        };
+        let listing = self
+            .socket
+            .run_command(
+                self.ssh_shell_kind,
+                program,
+                &[list_names, directory_name.as_ref()],
+                true,
+            )
+            .await
+            .log_err()?;
+        for name in super::installed_server_binaries(&listing) {
+            let Ok(name) = RelPath::from_unix_str(name) else {
+                continue;
+            };
+            let path = directory.join(name);
+            let runs = self
+                .socket
+                .run_command(
+                    self.ssh_shell_kind,
+                    &path.display(self.path_style()),
+                    &["version"],
+                    true,
+                )
+                .await
+                .is_ok();
+            if runs {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    async fn install_server_binary(
+        &self,
+        delegate: &Arc<dyn RemoteClientDelegate>,
+        release_channel: ReleaseChannel,
+        binary_name: &str,
+        dst_path: &RelPath,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
         let wanted_version = cx.update(|cx| match release_channel {
             ReleaseChannel::Dev => {
                 anyhow::bail!(
@@ -931,10 +1002,10 @@ impl SshRemoteConnection {
                 .await
             {
                 Ok(_) => {
-                    self.extract_server_binary(&dst_path, &tmp_path_compressed, delegate, cx)
+                    self.extract_server_binary(dst_path, &tmp_path_compressed, delegate, cx)
                         .await
                         .context("extracting server binary")?;
-                    return Ok(dst_path.into());
+                    return Ok(());
                 }
                 Err(e) => {
                     log::error!(
@@ -956,10 +1027,10 @@ impl SshRemoteConnection {
         self.upload_local_server_binary(&src_path, &tmp_path_compressed, delegate, cx)
             .await
             .context("uploading server binary")?;
-        self.extract_server_binary(&dst_path, &tmp_path_compressed, delegate, cx)
+        self.extract_server_binary(dst_path, &tmp_path_compressed, delegate, cx)
             .await
             .context("extracting server binary")?;
-        Ok(dst_path.into())
+        Ok(())
     }
 
     async fn download_binary_on_server(

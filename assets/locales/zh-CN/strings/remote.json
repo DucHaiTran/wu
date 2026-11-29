@@ -14,5 +14,6 @@
   "Streaming remote server into WSL": "正在将远程服务器流式传输到 WSL",
   "Uploading remote development server": "正在上传远程开发服务器",
   "Uploading remote server": "正在上传远程服务器",
+  "Using an earlier remote server found on the host": "正在使用主机上已有的较早版本远程服务器",
   "Waiting for existing connection attempt": "正在等待现有的连接尝试"
 }
