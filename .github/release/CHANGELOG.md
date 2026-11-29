@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
+## 1.5.5 - 2026-11-29
+
+- Connect to SSH, WSL and Dev Container projects with the newest remote server already on the remote machine when no server matching Wu's version can be installed.
+- Name release-fast builds "Wu Fast R" in the Windows taskbar's menu.
+
 ## 1.5.4 - 2026-11-29
 
 - Count the projects open in a window in the title bar, and list them with the recent ones from that button.
