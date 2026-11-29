@@ -2,6 +2,16 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
+## 1.5.3 - 2026-11-29
+
+- Compare a file from the Git panel with the right version: one under Changes with its staged copy, one under Staged Changes with the last commit.
+- Stage, unstage and restore single hunks of a file's diff with icon buttons between its two sides, like VS Code.
+- Mark the changes of a file's diff on its scrollbar.
+- Make HEAD stand out in the Git Graph.
+- Ask for a name when copying a chat, suggesting the current name with "-Fork".
+- Open a repository's folder, close and reopen the repository, or remove its folder from the project from the Git panel's repository list.
+- Fix the warning about a chat open elsewhere showing twice.
+
 ## 1.5.2 - 2026-11-28
 
 - Bring Git Graph Enhanced's features to the Git Graph: jump to the current commit, step through a branch's commits and fork points, and run tag, branch, checkout, revert, drop, merge, rebase, reset, push, pull and fetch actions from the context menus.
