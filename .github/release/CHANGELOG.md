@@ -2,6 +2,15 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
+## 1.5.4 - 2026-11-29
+
+- Count the projects open in a window in the title bar, and list them with the recent ones from that button.
+- Show an icon on each project tab, with projects on another machine marked by their host's icon, and make the current project's tab stand out.
+- Choose between a tab for each open project and only the current project's name with `title_bar.project_display`.
+- Switch between the projects open in a window with Ctrl+Alt+1 to 9.
+- Show the host of remote projects among the open projects in the project list.
+- Default to Cancel when asked about a chat open elsewhere.
+
 ## 1.5.3 - 2026-11-29
 
 - Compare a file from the Git panel with the right version: one under Changes with its staged copy, one under Staged Changes with the last commit.
