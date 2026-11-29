@@ -60,7 +60,7 @@ pub struct SoloDiffView {
 impl SoloDiffView {
     /// With `preview`, the diff opens in the pane's preview tab, which the next preview replaces,
     /// like a single click in VS Code; without it, the tab stays, like a double click.
-    pub fn open_or_focus(
+    pub(crate) fn open_or_focus(
         entry: GitStatusEntry,
         repository: Entity<Repository>,
         workspace: WeakEntity<Workspace>,

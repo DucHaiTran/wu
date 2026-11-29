@@ -2980,11 +2980,11 @@ impl RepositorySettingsModal {
             .upgrade()
             .map(|graph| graph.read(cx).view_options())
             .unwrap_or_default();
-        let mut option = |id: &'static str,
-                          label: SharedString,
-                          description: Option<SharedString>,
-                          checked: bool,
-                          update: fn(&mut GraphViewOptions, bool)| {
+        let option = |id: &'static str,
+                      label: SharedString,
+                      description: Option<SharedString>,
+                      checked: bool,
+                      update: fn(&mut GraphViewOptions, bool)| {
             v_flex()
                 .child(
                     Checkbox::new(id, ToggleState::from(checked))
