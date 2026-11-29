@@ -6672,7 +6672,8 @@ impl GitPanel {
 
     fn render_repositories_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let git_store = self.project.read(cx).git_store().read(cx);
-        if git_store.repositories().len() < 2 {
+        // Shown for a single repository too, so its menu stays reachable.
+        if git_store.repositories().is_empty() {
             return None;
         }
         let mut repositories = git_store
@@ -7010,6 +7011,23 @@ impl GitPanel {
             .worktrees(cx)
             .find(|worktree| worktree.read(cx).abs_path().as_ref() == path.as_path())
             .map(|worktree| worktree.read(cx).id());
+        // Relative to the innermost project folder holding it. A repository that is a project
+        // folder itself has nothing left, so it goes by the folder's name instead.
+        let relative_path = project
+            .visible_worktrees(cx)
+            .filter_map(|worktree| {
+                let worktree_path = worktree.read(cx).abs_path();
+                let relative = path.strip_prefix(worktree_path.as_ref()).ok()?;
+                let relative = if relative.as_os_str().is_empty() {
+                    worktree_path.file_name()?.to_string_lossy().into_owned()
+                } else {
+                    relative.to_string_lossy().into_owned()
+                };
+                Some((worktree_path.as_os_str().len(), relative))
+            })
+            .max_by_key(|(worktree_path_length, _)| *worktree_path_length)
+            .map(|(_, relative)| relative)
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
         let open_label = if cfg!(target_os = "macos") {
             t!("Open in Finder")
         } else if cfg!(target_os = "windows") {
@@ -7029,6 +7047,18 @@ impl GitPanel {
                             let path = path.clone();
                             move |_, cx| cx.open_with_system(&path)
                         }),
+                )
+                .separator()
+                .entry(t!("Copy Path"), Some(CopyPath.boxed_clone()), {
+                    let path = path.to_string_lossy().into_owned();
+                    move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                })
+                .entry(
+                    t!("Copy Relative Path"),
+                    Some(CopyRelativePath.boxed_clone()),
+                    move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(relative_path.clone()))
+                    },
                 )
                 .separator()
                 .map(|menu| {
@@ -14007,7 +14037,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_repositories_section_is_hidden_for_a_single_repository(cx: &mut TestAppContext) {
+    async fn test_repositories_section_is_shown_for_a_single_repository(cx: &mut TestAppContext) {
         init_test(cx);
         let (_, _project, workspace, panel, mut cx) = setup_git_panel_with_changes(
             cx,
@@ -14021,7 +14051,7 @@ mod tests {
         });
         cx.run_until_parked();
 
-        assert!(cx.debug_bounds("repositories-header").is_none());
+        assert!(cx.debug_bounds("repositories-header").is_some());
     }
 
     #[gpui::test]
