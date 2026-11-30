@@ -2,6 +2,11 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
+## 1.5.7 - 2026-11-30
+
+- Give diff views a scrollbar like VS Code's diff editor: an opaque overview with a column for the changes, each as tall as the lines it adds and deletes, next to search results, selected text, diagnostics and cursors in VS Code's colors.
+- Name the buttons between the sides of a file's diff Stage Block, Unstage Block and Revert Block.
+
 ## 1.5.6 - 2026-11-29
 
 - Hide the worktree and branch buttons in the title bar by default; show them again with `title_bar.show_worktree_name` and `title_bar.show_branch_name`.
