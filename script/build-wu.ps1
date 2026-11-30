@@ -4,8 +4,10 @@
 #   dev:    the Wu-Dev-x86_64.exe installer, kept as <builds>\Wu-Dev-<version>.exe
 # <builds> is the wu-builds folder next to this repository, or $env:WU_INSTALLER_ARCHIVE_DIR.
 # Start it with: Start-Process pwsh -ArgumentList '-NoProfile','-NoExit','-File','script\build-wu.ps1','-Channel','stable'
+# -Jobs sets how many crates compile at once; fewer is slower but needs less memory.
 param(
-  [ValidateSet('fast', 'stable', 'dev')][string]$Channel = 'fast'
+  [ValidateSet('fast', 'stable', 'dev')][string]$Channel = 'fast',
+  [ValidateRange(1, 64)][int]$Jobs = 3
 )
 
 $workspace = (Resolve-Path "$PSScriptRoot\..").Path
@@ -22,7 +24,7 @@ $env:TEMP = $tempDir; $env:TMP = $tempDir
 $cmakeDir = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 if (Test-Path $cmakeDir) { $env:PATH = "$cmakeDir;$env:PATH" }
 # More parallel rustc processes ran the build machine out of memory.
-$env:CARGO_BUILD_JOBS = "3"
+$env:CARGO_BUILD_JOBS = "$Jobs"
 Set-Location $workspace
 
 if ($Channel -eq 'fast') {
