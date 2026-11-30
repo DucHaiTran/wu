@@ -204,6 +204,7 @@ impl SoloDiffView {
                 })),
                 cx,
             );
+            editor.set_show_diff_overview(true, cx);
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_should_serialize(false, cx);
                 // The staged version changes by staging and unstaging, not by typing.
@@ -501,9 +502,9 @@ impl DiffHunkRenderer for GutterDiffHunkRenderer {
         };
         let focus_handle = editor.focus_handle(cx);
         let (stage_icon, stage_label) = if stage {
-            (IconName::Plus, t!("Stage Hunk"))
+            (IconName::Plus, t!("Stage Block"))
         } else {
-            (IconName::Dash, t!("Unstage Hunk"))
+            (IconName::Dash, t!("Unstage Block"))
         };
 
         v_flex()
@@ -525,7 +526,7 @@ impl DiffHunkRenderer for GutterDiffHunkRenderer {
                         .shape(IconButtonShape::Square)
                         .disabled(is_created_file)
                         .tooltip(move |_, cx| {
-                            Tooltip::for_action_in(t!("Restore Hunk"), &Restore, &focus_handle, cx)
+                            Tooltip::for_action_in(t!("Revert Block"), &Restore, &focus_handle, cx)
                         })
                         .on_click(move |_, window, cx| {
                             editor.update(cx, |editor, cx| {

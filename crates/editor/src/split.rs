@@ -583,6 +583,13 @@ impl SplittableEditor {
         self.lhs.is_some()
     }
 
+    /// Gives the editor on the right, whose scrollbar is the rightmost one, the diff overview
+    /// column of VS Code's diff editor.
+    pub fn set_show_diff_overview(&self, show: bool, cx: &mut Context<Self>) {
+        self.rhs_editor
+            .update(cx, |editor, cx| editor.set_show_diff_overview(show, cx));
+    }
+
     pub fn set_diff_hunk_renderer(
         &self,
         renderer: Option<Arc<dyn DiffHunkRenderer>>,

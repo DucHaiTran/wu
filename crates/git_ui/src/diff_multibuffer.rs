@@ -89,6 +89,7 @@ impl DiffMultibuffer {
                 window,
                 cx,
             );
+            diff_display_editor.set_show_diff_overview(true, cx);
             configure_editor(&mut diff_display_editor, cx);
             diff_display_editor
         });

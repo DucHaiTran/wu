@@ -364,6 +364,8 @@ pub enum SplitSide {
 
 impl EditorElement {
     pub(crate) const SCROLLBAR_WIDTH: Pixels = ui::EDITOR_SCROLLBAR_WIDTH;
+    /// The column a diff view adds to the right of its vertical scrollbar for the changes.
+    const DIFF_OVERVIEW_WIDTH: Pixels = px(12.);
 
     pub fn new(editor: &Entity<Editor>, style: EditorStyle) -> Self {
         Self {
@@ -1407,7 +1409,10 @@ impl EditorElement {
 
         let editor_settings = EditorSettings::get_global(cx);
         let scrollbar_settings = editor_settings.scrollbar;
+        let diff_overview_width = self.diff_overview_width(cx);
         let show_scrollbars = match scrollbar_settings.show {
+            // A diff view's overview stays in sight, as in VS Code.
+            ShowScrollbar::Auto | ShowScrollbar::System if !diff_overview_width.is_zero() => true,
             ShowScrollbar::Auto => {
                 let editor = self.editor.read(cx);
                 let is_singleton = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
@@ -1450,7 +1455,7 @@ impl EditorElement {
             .then_some(content_offset)
             .unwrap_or_default();
 
-        Some(EditorScrollbars::from_scrollbar_axes(
+        let mut scrollbars = EditorScrollbars::from_scrollbar_axes(
             ScrollbarAxes {
                 horizontal: scrollbar_settings.axes.horizontal
                     && self.editor.read(cx).show_scrollbars.horizontal,
@@ -1461,12 +1466,25 @@ impl EditorElement {
             content_offset,
             scroll_position,
             self.style.scrollbar_width,
+            self.style.scrollbar_width + diff_overview_width,
             right_margin,
             editor_width,
             show_scrollbars,
             self.editor.read(cx).scroll_manager.active_scrollbar_state(),
             window,
-        ))
+        );
+        if let Some(vertical) = scrollbars.vertical.as_mut() {
+            vertical.diff_overview_width = diff_overview_width;
+        }
+        Some(scrollbars)
+    }
+
+    fn diff_overview_width(&self, cx: &App) -> Pixels {
+        if self.editor.read(cx).show_diff_overview {
+            Self::DIFF_OVERVIEW_WIDTH
+        } else {
+            Pixels::ZERO
+        }
     }
 
     fn layout_minimap(
@@ -5975,10 +5993,32 @@ impl EditorElement {
             let hitbox = &scrollbar_layout.hitbox;
             if scrollbars_layout.visible {
                 window.paint_layer(hitbox.bounds, |window| {
+                    let diff_overview_width = scrollbar_layout.diff_overview_width;
+                    if !diff_overview_width.is_zero() {
+                        // The track of an editor's scrollbar lets the text show through, which
+                        // would blur the markers of a diff view's overview.
+                        window
+                            .paint_quad(fill(hitbox.bounds, cx.theme().colors().editor_background));
+                    }
                     window.paint_quad(fill(
                         hitbox.bounds,
                         cx.theme().colors().scrollbar_track_background,
                     ));
+                    if !diff_overview_width.is_zero() {
+                        let border = cx.theme().colors().border_variant;
+                        for x in [
+                            hitbox.bounds.left(),
+                            hitbox.bounds.right() - diff_overview_width,
+                        ] {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(x, hitbox.bounds.top()),
+                                    size(ScrollbarLayout::BORDER_WIDTH, hitbox.bounds.size.height),
+                                ),
+                                border,
+                            ));
+                        }
+                    }
 
                     if axis == ScrollbarAxis::Vertical {
                         let fast_markers =
@@ -6207,17 +6247,22 @@ impl EditorElement {
     ) {
         self.editor.update(cx, |editor, cx| {
             let is_singleton = editor.buffer_kind(cx) == ItemBufferKind::Singleton;
+            let diff_overview = editor.show_diff_overview;
+            // A diff view shows one file or a few, so what is marked for a single file is
+            // worth marking there too.
+            let shows_highlights = is_singleton || diff_overview;
             let scrollbar_settings = EditorSettings::get_global(cx).scrollbar;
             let show_git_diff_markers = scrollbar_settings.git_diff
-                && (is_singleton || editor.allow_git_diff_scrollbar_markers);
-            // In a diff view the changes are what the scrollbar is for, so they get its whole
-            // width, like the overview ruler of VS Code's diff editor.
-            let git_diff_lane = if !is_singleton && editor.allow_git_diff_scrollbar_markers {
+                && (is_singleton || editor.allow_git_diff_scrollbar_markers || diff_overview);
+            let git_diff_lane = if diff_overview {
+                MarkerLane::DiffOverview
+            } else if !is_singleton && editor.allow_git_diff_scrollbar_markers {
+                // The changes are what this scrollbar is for, so they get its whole width.
                 MarkerLane::Wide
             } else {
                 MarkerLane::Column(0)
             };
-            if !is_singleton && !show_git_diff_markers {
+            if !shows_highlights && !show_git_diff_markers {
                 editor.scrollbar_marker_state.dirty = true;
                 editor.scrollbar_marker_state.markers = Default::default();
                 editor.scrollbar_marker_state.pending_refresh = None;
@@ -6244,19 +6289,45 @@ impl EditorElement {
                             let max_point = snapshot.display_snapshot.buffer_snapshot().max_point();
                             let mut marker_quads = Vec::new();
                             if show_git_diff_markers {
+                                let spacers = if diff_overview {
+                                    let end_row = snapshot.display_snapshot.max_point().row();
+                                    snapshot
+                                        .display_snapshot
+                                        .blocks_in_range(DisplayRow(0)..end_row.next_row())
+                                        .filter_map(|(row, block)| match block {
+                                            Block::Spacer { height, .. } => Some((row, *height)),
+                                            _ => None,
+                                        })
+                                        .collect::<Vec<_>>()
+                                } else {
+                                    Vec::new()
+                                };
                                 let marker_row_ranges =
                                     snapshot.buffer_snapshot().diff_hunks().map(|hunk| {
-                                        let start_display_row =
-                                            MultiBufferPoint::new(hunk.row_range.start.0, 0)
-                                                .to_display_point(&snapshot.display_snapshot)
-                                                .row();
-                                        let mut end_display_row =
-                                            MultiBufferPoint::new(hunk.row_range.end.0, 0)
-                                                .to_display_point(&snapshot.display_snapshot)
-                                                .row();
-                                        if end_display_row != start_display_row {
-                                            end_display_row.0 -= 1;
-                                        }
+                                        let (start_display_row, end_display_row) = if diff_overview
+                                        {
+                                            let rows =
+                                                diff_overview_rows(&snapshot, &spacers, &hunk);
+                                            let last_row = if rows.end > rows.start {
+                                                DisplayRow(rows.end.0 - 1)
+                                            } else {
+                                                rows.start
+                                            };
+                                            (rows.start, last_row)
+                                        } else {
+                                            let start_display_row =
+                                                MultiBufferPoint::new(hunk.row_range.start.0, 0)
+                                                    .to_display_point(&snapshot.display_snapshot)
+                                                    .row();
+                                            let mut end_display_row =
+                                                MultiBufferPoint::new(hunk.row_range.end.0, 0)
+                                                    .to_display_point(&snapshot.display_snapshot)
+                                                    .row();
+                                            if end_display_row != start_display_row {
+                                                end_display_row.0 -= 1;
+                                            }
+                                            (start_display_row, end_display_row)
+                                        };
                                         let color = match &hunk.status().kind {
                                             DiffHunkStatusKind::Added => {
                                                 theme.colors().version_control_added
@@ -6282,7 +6353,7 @@ impl EditorElement {
                             }
 
                             for (background_highlight_id, (_, background_ranges)) in
-                                background_highlights.iter().filter(|_| is_singleton)
+                                background_highlights.iter().filter(|_| shows_highlights)
                             {
                                 let is_search_highlights = matches!(
                                     background_highlight_id,
@@ -6299,10 +6370,26 @@ impl EditorElement {
                                     || (is_text_highlights && scrollbar_settings.selected_text)
                                     || (is_symbol_occurrences && scrollbar_settings.selected_symbol)
                                 {
-                                    let mut color = theme.status().info;
-                                    if is_symbol_occurrences {
-                                        color.fade_out(0.5);
-                                    }
+                                    let color = if diff_overview {
+                                        // The colors of VS Code's overview ruler, which a diff
+                                        // view's scrollbar takes after.
+                                        let color = if is_search_highlights {
+                                            gpui::rgba(0xd186167e)
+                                        } else if *background_highlight_id
+                                            == HighlightKey::DocumentHighlightWrite
+                                        {
+                                            gpui::rgba(0xc0a0c0cc)
+                                        } else {
+                                            gpui::rgba(0xa0a0a0cc)
+                                        };
+                                        Hsla::from(color)
+                                    } else {
+                                        let mut color = theme.status().info;
+                                        if is_symbol_occurrences {
+                                            color.fade_out(0.5);
+                                        }
+                                        color
+                                    };
                                     let marker_row_ranges = background_ranges.iter().map(|range| {
                                         let display_start = range
                                             .start
@@ -6322,7 +6409,7 @@ impl EditorElement {
                                 }
                             }
 
-                            if is_singleton
+                            if shows_highlights
                                 && scrollbar_settings.diagnostics != ScrollbarDiagnostics::None
                             {
                                 let diagnostics = snapshot
@@ -8425,7 +8512,7 @@ impl Element for EditorElement {
                     let vertical_scrollbar_width = (scrollbars_shown
                         && settings.scrollbar.axes.vertical
                         && self.editor.read(cx).show_scrollbars.vertical)
-                        .then_some(style.scrollbar_width)
+                        .then_some(style.scrollbar_width + self.diff_overview_width(cx))
                         .unwrap_or_default();
                     let minimap_width = self
                         .get_minimap_width(
@@ -10085,6 +10172,7 @@ impl EditorScrollbars {
         content_offset: gpui::Point<Pixels>,
         scroll_position: gpui::Point<f64>,
         scrollbar_width: Pixels,
+        vertical_scrollbar_width: Pixels,
         right_margin: Pixels,
         editor_width: Pixels,
         show_scrollbars: bool,
@@ -10113,7 +10201,7 @@ impl EditorScrollbars {
             ScrollbarAxis::Vertical => Bounds::from_anchor_and_size(
                 gpui::Anchor::TopRight,
                 editor_bounds.top_right(),
-                size(scrollbar_width, viewport_size.height),
+                size(vertical_scrollbar_width, viewport_size.height),
             ),
         };
 
@@ -10164,7 +10252,67 @@ impl EditorScrollbars {
     }
 }
 
-/// Where markers go across the scrollbar.
+/// The display rows a change takes in a diff view, as VS Code's overview ruler marks it: with the
+/// lines it deletes, which are rows of their own above the change, or spacers standing in for
+/// them when the diff is split.
+fn diff_overview_rows(
+    snapshot: &EditorSnapshot,
+    spacers: &[(DisplayRow, u32)],
+    hunk: &multi_buffer::MultiBufferDiffHunk,
+) -> Range<DisplayRow> {
+    let buffer_snapshot = snapshot.buffer_snapshot();
+    let display_row = |point: MultiBufferPoint, bias: Bias| {
+        snapshot
+            .display_snapshot
+            .point_to_display_point(point, bias)
+            .row()
+    };
+    let deleted_rows = buffer_snapshot
+        .diff_for_buffer_id(hunk.buffer_id)
+        .map(|diff| {
+            let base_text = diff.base_text();
+            let start = base_text.offset_to_point(hunk.diff_base_byte_range.start.0);
+            let end = base_text.offset_to_point(hunk.diff_base_byte_range.end.0);
+            end.row - start.row + u32::from(end.column > 0)
+        })
+        .unwrap_or(0);
+    let first_row = hunk.row_range.start.0;
+    let shows_deleted_rows = deleted_rows > 0
+        && first_row >= deleted_rows
+        && buffer_snapshot
+            .row_infos(MultiBufferRow(first_row - deleted_rows))
+            .next()
+            .and_then(|info| info.diff_status)
+            .is_some_and(|status| status.is_deleted());
+    let start_row = if shows_deleted_rows {
+        first_row - deleted_rows
+    } else {
+        first_row
+    };
+    let mut start = display_row(MultiBufferPoint::new(start_row, 0), Bias::Left);
+    let mut end = if hunk.row_range.is_empty() {
+        if shows_deleted_rows {
+            display_row(MultiBufferPoint::new(first_row, 0), Bias::Left)
+        } else {
+            start
+        }
+    } else {
+        let last_row = MultiBufferRow(hunk.row_range.end.0 - 1);
+        let last_point = MultiBufferPoint::new(last_row.0, buffer_snapshot.line_len(last_row));
+        display_row(last_point, Bias::Right).next_row()
+    };
+    for &(row, height) in spacers {
+        if row.0 + height == start.0 {
+            start = row;
+        } else if row == end {
+            end = DisplayRow(row.0 + height);
+        }
+    }
+    start..end
+}
+
+/// Where markers go across the scrollbar. A diff view's overview column is kept apart from the
+/// rest, so only `DiffOverview` markers go there.
 #[derive(Clone, Copy)]
 enum MarkerLane {
     /// One of three side-by-side columns, as tall as the rows marked.
@@ -10173,6 +10321,8 @@ enum MarkerLane {
     Wide,
     /// The whole width, one line high.
     Line,
+    /// The diff view's overview column, as tall as the rows marked.
+    DiffOverview,
 }
 
 #[derive(Clone)]
@@ -10182,6 +10332,8 @@ struct ScrollbarLayout {
     text_unit_size: Pixels,
     thumb_bounds: Option<Bounds<Pixels>>,
     thumb_state: ScrollbarThumbState,
+    /// The width at the right of the scrollbar kept for a diff view's overview column.
+    diff_overview_width: Pixels,
 }
 
 impl ScrollbarLayout {
@@ -10307,6 +10459,7 @@ impl ScrollbarLayout {
             text_unit_size,
             thumb_bounds,
             thumb_state: Default::default(),
+            diff_overview_width: Pixels::ZERO,
         }
     }
 
@@ -10355,9 +10508,11 @@ impl ScrollbarLayout {
             min: Pixels,
             max: Pixels,
         }
+        // The lanes other than the diff overview share what the overview column leaves.
+        let markers_width = self.hitbox.size.width - self.diff_overview_width;
         let (x_range, height_limit) = match lane {
             MarkerLane::Column(column) => {
-                let column_width = ((self.hitbox.size.width - Self::BORDER_WIDTH) / 3.0).floor();
+                let column_width = ((markers_width - Self::BORDER_WIDTH) / 3.0).floor();
                 let start = Self::BORDER_WIDTH + (column as f32 * column_width);
                 let end = start + column_width;
                 (
@@ -10371,7 +10526,7 @@ impl ScrollbarLayout {
             MarkerLane::Wide => (
                 Range {
                     start: Self::BORDER_WIDTH,
-                    end: self.hitbox.size.width,
+                    end: markers_width,
                 },
                 MinMax {
                     min: Self::MIN_MARKER_HEIGHT,
@@ -10381,11 +10536,21 @@ impl ScrollbarLayout {
             MarkerLane::Line => (
                 Range {
                     start: Self::BORDER_WIDTH,
-                    end: self.hitbox.size.width,
+                    end: markers_width,
                 },
                 MinMax {
                     min: Self::LINE_MARKER_HEIGHT,
                     max: Self::LINE_MARKER_HEIGHT,
+                },
+            ),
+            MarkerLane::DiffOverview => (
+                Range {
+                    start: markers_width + Self::BORDER_WIDTH,
+                    end: self.hitbox.size.width,
+                },
+                MinMax {
+                    min: Self::MIN_MARKER_HEIGHT,
+                    max: px(f32::MAX),
                 },
             ),
         };

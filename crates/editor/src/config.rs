@@ -227,6 +227,19 @@ impl Editor {
         }
     }
 
+    /// Widens the vertical scrollbar of a diff view into two columns, like VS Code's diff
+    /// editor: the changes on the right, and search results, selected text and cursors on the
+    /// left. The scrollbar then covers the text under it, and always shows.
+    pub fn set_show_diff_overview(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_diff_overview != show {
+            self.show_diff_overview = show;
+            self.scrollbar_marker_state.dirty = true;
+            self.scrollbar_marker_state.markers = Default::default();
+            self.scrollbar_marker_state.pending_refresh = None;
+            cx.notify();
+        }
+    }
+
     pub fn set_show_code_actions(&mut self, show_code_actions: bool, cx: &mut Context<Self>) {
         self.show_code_actions = Some(show_code_actions);
         cx.notify();
