@@ -55,6 +55,7 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     _settings_subscription: Subscription,
+    _diff_subscription: Subscription,
 }
 
 impl SoloDiffView {
@@ -241,6 +242,13 @@ impl SoloDiffView {
                     cx.notify();
                 }
             });
+        // The excerpts were taken around the changes there were when the diff opened, so changes
+        // made later, here or by another program, need excerpts of their own.
+        let diff_subscription = cx.subscribe(&diff, |this, _, event, cx| {
+            if let buffer_diff::BufferDiffEvent::DiffChanged(_) = event {
+                this.refresh_excerpts(cx);
+            }
+        });
 
         Self {
             repository,
@@ -253,7 +261,23 @@ impl SoloDiffView {
             workspace: workspace.downgrade(),
             showing_full_file,
             _settings_subscription: settings_subscription,
+            _diff_subscription: diff_subscription,
         }
+    }
+
+    fn refresh_excerpts(&mut self, cx: &mut Context<Self>) {
+        let (ranges, context_line_count) =
+            Self::excerpt_ranges(&self.buffer, &self.diff, self.showing_full_file, cx);
+        self.editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::for_buffer(&self.buffer, cx),
+                self.buffer.clone(),
+                ranges,
+                context_line_count,
+                self.diff.clone(),
+                cx,
+            );
+        });
     }
 
     fn build_multibuffer(
