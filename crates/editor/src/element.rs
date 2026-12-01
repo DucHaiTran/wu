@@ -364,8 +364,9 @@ pub enum SplitSide {
 
 impl EditorElement {
     pub(crate) const SCROLLBAR_WIDTH: Pixels = ui::EDITOR_SCROLLBAR_WIDTH;
-    /// The column a diff view adds to the right of its vertical scrollbar for the changes.
-    const DIFF_OVERVIEW_WIDTH: Pixels = px(12.);
+    /// The column a diff view adds to the right of its vertical scrollbar for the changes, as
+    /// wide as VS Code's: half for the deleted lines and half for the added ones.
+    const DIFF_OVERVIEW_WIDTH: Pixels = px(30.);
 
     pub fn new(editor: &Entity<Editor>, style: EditorStyle) -> Self {
         Self {
@@ -3514,7 +3515,13 @@ impl EditorElement {
         let scale = window.scale_factor();
         let pattern_size =
             Self::spacer_pattern_period(f32::from(line_height) * scale, target_size * scale);
-        let color = cx.theme().colors().panel_background;
+        // VS Code's `diffEditor.diagonalFill`. The panel background these stripes had is nearly
+        // the editor's own in many themes, which hid the lines missing on this side.
+        let color = if cx.theme().appearance().is_light() {
+            gpui::rgba(0x22222233)
+        } else {
+            gpui::rgba(0xcccccc33)
+        };
         let background = pattern_slash(color, 2.0, pattern_size - 2.0);
 
         div()
@@ -6047,21 +6054,8 @@ impl EditorElement {
                                 cx.theme().colors().scrollbar_thumb_background
                             }
                         };
-                        let thumb_bounds = thumb_bounds.extend(match axis {
-                            ScrollbarAxis::Horizontal => Edges {
-                                top: -ScrollbarLayout::THUMB_INSET,
-                                bottom: -ScrollbarLayout::THUMB_INSET,
-                                ..Default::default()
-                            },
-                            ScrollbarAxis::Vertical => Edges {
-                                left: -ScrollbarLayout::THUMB_INSET,
-                                right: -ScrollbarLayout::THUMB_INSET,
-                                ..Default::default()
-                            },
-                        });
-                        window.paint_quad(fill(thumb_bounds, scrollbar_thumb_color).corner_radii(
-                            Corners::all(Pixels::MAX).clamp_radii_for_quad_size(thumb_bounds.size),
-                        ));
+                        // As in VS Code, the thumb is square and as wide as the scrollbar.
+                        window.paint_quad(fill(thumb_bounds, scrollbar_thumb_color));
 
                         if any_scrollbar_dragged {
                             window.set_window_cursor_style(CursorStyle::Arrow);
@@ -6254,9 +6248,7 @@ impl EditorElement {
             let scrollbar_settings = EditorSettings::get_global(cx).scrollbar;
             let show_git_diff_markers = scrollbar_settings.git_diff
                 && (is_singleton || editor.allow_git_diff_scrollbar_markers || diff_overview);
-            let git_diff_lane = if diff_overview {
-                MarkerLane::DiffOverview
-            } else if !is_singleton && editor.allow_git_diff_scrollbar_markers {
+            let git_diff_lane = if !is_singleton && editor.allow_git_diff_scrollbar_markers {
                 // The changes are what this scrollbar is for, so they get its whole width.
                 MarkerLane::Wide
             } else {
@@ -6288,46 +6280,69 @@ impl EditorElement {
                         .background_spawn(async move {
                             let max_point = snapshot.display_snapshot.buffer_snapshot().max_point();
                             let mut marker_quads = Vec::new();
-                            if show_git_diff_markers {
-                                let spacers = if diff_overview {
-                                    let end_row = snapshot.display_snapshot.max_point().row();
-                                    snapshot
-                                        .display_snapshot
-                                        .blocks_in_range(DisplayRow(0)..end_row.next_row())
-                                        .filter_map(|(row, block)| match block {
-                                            Block::Spacer { height, .. } => Some((row, *height)),
-                                            _ => None,
-                                        })
-                                        .collect::<Vec<_>>()
-                                } else {
-                                    Vec::new()
+                            if show_git_diff_markers && diff_overview {
+                                let end_row = snapshot.display_snapshot.max_point().row();
+                                let spacers = snapshot
+                                    .display_snapshot
+                                    .blocks_in_range(DisplayRow(0)..end_row.next_row())
+                                    .filter_map(|(row, block)| match block {
+                                        Block::Spacer { height, .. } => Some((row, *height)),
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>();
+                                let colored = |rows: Range<DisplayRow>, color: Hsla| {
+                                    let last_row = if rows.end > rows.start {
+                                        DisplayRow(rows.end.0 - 1)
+                                    } else {
+                                        rows.start
+                                    };
+                                    ColoredRange {
+                                        start: rows.start,
+                                        end: last_row,
+                                        color,
+                                    }
                                 };
+                                let mut deleted = Vec::new();
+                                let mut added = Vec::new();
+                                for hunk in snapshot.buffer_snapshot().diff_hunks() {
+                                    let rows = diff_overview_rows(&snapshot, &spacers, &hunk);
+                                    if let Some(rows) = rows.deleted {
+                                        deleted.push(colored(
+                                            rows,
+                                            theme.colors().version_control_deleted,
+                                        ));
+                                    }
+                                    if let Some(rows) = rows.added {
+                                        added.push(colored(
+                                            rows,
+                                            theme.colors().version_control_added,
+                                        ));
+                                    }
+                                }
+                                marker_quads.extend(scrollbar_layout.marker_quads_for_ranges(
+                                    deleted,
+                                    MarkerLane::DiffOverviewDeleted,
+                                ));
+                                marker_quads.extend(
+                                    scrollbar_layout.marker_quads_for_ranges(
+                                        added,
+                                        MarkerLane::DiffOverviewAdded,
+                                    ),
+                                );
+                            } else if show_git_diff_markers {
                                 let marker_row_ranges =
                                     snapshot.buffer_snapshot().diff_hunks().map(|hunk| {
-                                        let (start_display_row, end_display_row) = if diff_overview
-                                        {
-                                            let rows =
-                                                diff_overview_rows(&snapshot, &spacers, &hunk);
-                                            let last_row = if rows.end > rows.start {
-                                                DisplayRow(rows.end.0 - 1)
-                                            } else {
-                                                rows.start
-                                            };
-                                            (rows.start, last_row)
-                                        } else {
-                                            let start_display_row =
-                                                MultiBufferPoint::new(hunk.row_range.start.0, 0)
-                                                    .to_display_point(&snapshot.display_snapshot)
-                                                    .row();
-                                            let mut end_display_row =
-                                                MultiBufferPoint::new(hunk.row_range.end.0, 0)
-                                                    .to_display_point(&snapshot.display_snapshot)
-                                                    .row();
-                                            if end_display_row != start_display_row {
-                                                end_display_row.0 -= 1;
-                                            }
-                                            (start_display_row, end_display_row)
-                                        };
+                                        let start_display_row =
+                                            MultiBufferPoint::new(hunk.row_range.start.0, 0)
+                                                .to_display_point(&snapshot.display_snapshot)
+                                                .row();
+                                        let mut end_display_row =
+                                            MultiBufferPoint::new(hunk.row_range.end.0, 0)
+                                                .to_display_point(&snapshot.display_snapshot)
+                                                .row();
+                                        if end_display_row != start_display_row {
+                                            end_display_row.0 -= 1;
+                                        }
                                         let color = match &hunk.status().kind {
                                             DiffHunkStatusKind::Added => {
                                                 theme.colors().version_control_added
@@ -10252,14 +10267,21 @@ impl EditorScrollbars {
     }
 }
 
-/// The display rows a change takes in a diff view, as VS Code's overview ruler marks it: with the
-/// lines it deletes, which are rows of their own above the change, or spacers standing in for
-/// them when the diff is split.
+/// Where a change goes in a diff view's overview column. As in VS Code, the lines it deletes
+/// are marked in the left half and the lines it adds in the right half.
+struct DiffOverviewRows {
+    deleted: Option<Range<DisplayRow>>,
+    added: Option<Range<DisplayRow>>,
+}
+
+/// The display rows a change deletes and adds in a diff view. Deleted lines are rows of their
+/// own above the added ones, or when the diff is split, the other side's lines aligned with the
+/// change, which the spacers on this side stand in for.
 fn diff_overview_rows(
     snapshot: &EditorSnapshot,
     spacers: &[(DisplayRow, u32)],
     hunk: &multi_buffer::MultiBufferDiffHunk,
-) -> Range<DisplayRow> {
+) -> DiffOverviewRows {
     let buffer_snapshot = snapshot.buffer_snapshot();
     let display_row = |point: MultiBufferPoint, bias: Bias| {
         snapshot
@@ -10284,35 +10306,34 @@ fn diff_overview_rows(
             .next()
             .and_then(|info| info.diff_status)
             .is_some_and(|status| status.is_deleted());
-    let start_row = if shows_deleted_rows {
-        first_row - deleted_rows
-    } else {
-        first_row
-    };
-    let mut start = display_row(MultiBufferPoint::new(start_row, 0), Bias::Left);
-    let mut end = if hunk.row_range.is_empty() {
-        if shows_deleted_rows {
-            display_row(MultiBufferPoint::new(first_row, 0), Bias::Left)
-        } else {
-            start
-        }
-    } else {
+    let first_display_row = display_row(MultiBufferPoint::new(first_row, 0), Bias::Left);
+    let added = (!hunk.row_range.is_empty()).then(|| {
         let last_row = MultiBufferRow(hunk.row_range.end.0 - 1);
         let last_point = MultiBufferPoint::new(last_row.0, buffer_snapshot.line_len(last_row));
-        display_row(last_point, Bias::Right).next_row()
-    };
-    for &(row, height) in spacers {
-        if row.0 + height == start.0 {
-            start = row;
-        } else if row == end {
-            end = DisplayRow(row.0 + height);
+        first_display_row..display_row(last_point, Bias::Right).next_row()
+    });
+    let deleted = (deleted_rows > 0).then(|| {
+        if shows_deleted_rows {
+            let start = MultiBufferPoint::new(first_row - deleted_rows, 0);
+            display_row(start, Bias::Left)..first_display_row
+        } else {
+            // A deletion alone leaves only a spacer on this side, right above where it was.
+            let start = if added.is_some() {
+                first_display_row
+            } else {
+                spacers
+                    .iter()
+                    .find(|(row, height)| row.0 + height == first_display_row.0)
+                    .map_or(first_display_row, |(row, _)| *row)
+            };
+            start..DisplayRow(start.0 + deleted_rows)
         }
-    }
-    start..end
+    });
+    DiffOverviewRows { deleted, added }
 }
 
 /// Where markers go across the scrollbar. A diff view's overview column is kept apart from the
-/// rest, so only `DiffOverview` markers go there.
+/// rest, so only `DiffOverviewDeleted` and `DiffOverviewAdded` markers go there.
 #[derive(Clone, Copy)]
 enum MarkerLane {
     /// One of three side-by-side columns, as tall as the rows marked.
@@ -10321,8 +10342,10 @@ enum MarkerLane {
     Wide,
     /// The whole width, one line high.
     Line,
-    /// The diff view's overview column, as tall as the rows marked.
-    DiffOverview,
+    /// The left half of the diff view's overview column, as tall as the deleted rows.
+    DiffOverviewDeleted,
+    /// The right half of the diff view's overview column, as tall as the added rows.
+    DiffOverviewAdded,
 }
 
 #[derive(Clone)]
@@ -10338,7 +10361,6 @@ struct ScrollbarLayout {
 
 impl ScrollbarLayout {
     const BORDER_WIDTH: Pixels = px(1.0);
-    const THUMB_INSET: Pixels = px(2.0);
     const LINE_MARKER_HEIGHT: Pixels = px(2.0);
     const MIN_MARKER_HEIGHT: Pixels = px(5.0);
     const MIN_THUMB_SIZE: Pixels = px(25.0);
@@ -10510,6 +10532,7 @@ impl ScrollbarLayout {
         }
         // The lanes other than the diff overview share what the overview column leaves.
         let markers_width = self.hitbox.size.width - self.diff_overview_width;
+        let diff_overview_half = (self.diff_overview_width / 2.0).floor();
         let (x_range, height_limit) = match lane {
             MarkerLane::Column(column) => {
                 let column_width = ((markers_width - Self::BORDER_WIDTH) / 3.0).floor();
@@ -10543,9 +10566,19 @@ impl ScrollbarLayout {
                     max: Self::LINE_MARKER_HEIGHT,
                 },
             ),
-            MarkerLane::DiffOverview => (
+            MarkerLane::DiffOverviewDeleted => (
                 Range {
                     start: markers_width + Self::BORDER_WIDTH,
+                    end: markers_width + diff_overview_half,
+                },
+                MinMax {
+                    min: Self::MIN_MARKER_HEIGHT,
+                    max: px(f32::MAX),
+                },
+            ),
+            MarkerLane::DiffOverviewAdded => (
+                Range {
+                    start: markers_width + diff_overview_half,
                     end: self.hitbox.size.width,
                 },
                 MinMax {

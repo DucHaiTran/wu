@@ -373,7 +373,8 @@ impl ScrollbarStyle {
     pub const fn to_pixels(&self) -> Pixels {
         match self {
             ScrollbarStyle::Regular => px(6.),
-            ScrollbarStyle::Editor => px(11.),
+            // VS Code's editor scrollbar width.
+            ScrollbarStyle::Editor => px(14.),
         }
     }
 }
@@ -1401,7 +1402,6 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
             if self.state.read(cx).visible() {
                 let state = self.state.read(cx);
                 let thumb_state = &state.thumb_state;
-                let style = state.style;
 
                 if thumb_state.is_dragging() {
                     capture_phase = DispatchPhase::Capture;
@@ -1485,13 +1485,10 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         ));
                     }
 
+                    // Square thumbs, as in VS Code.
                     window.paint_quad(quad(
                         *thumb_bounds,
-                        match style {
-                            ScrollbarStyle::Regular => Corners::all(Pixels::MAX)
-                                .clamp_radii_for_quad_size(thumb_bounds.size),
-                            ScrollbarStyle::Editor => Corners::default(),
-                        },
+                        Corners::default(),
                         thumb_color,
                         Edges::default(),
                         Hsla::transparent_black(),
