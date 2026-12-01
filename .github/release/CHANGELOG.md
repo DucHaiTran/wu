@@ -2,6 +2,13 @@
 
 All notable user-facing changes to Wu are listed here, newest first.
 
+## 1.5.8 - 2026-12-01
+
+- Split the changes column of a diff view's scrollbar like VS Code: deleted lines in red on the left half, added lines in green on the right half.
+- Make editor scrollbars as wide as VS Code's, with square thumbs, and the changes column of a diff view as wide as VS Code's.
+- Show the lines missing on one side of a split diff with grey diagonal stripes, as VS Code does.
+- Keep a file's diff up to date when the file changes, including changes made by another program.
+
 ## 1.5.7 - 2026-11-30
 
 - Give diff views a scrollbar like VS Code's diff editor: an opaque overview with a column for the changes, each as tall as the lines it adds and deletes, next to search results, selected text, diagnostics and cursors in VS Code's colors.
