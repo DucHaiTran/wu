@@ -353,6 +353,12 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         url: "https://github.com/dstrml/wu".into(),
                     },
                 ),
+                // Windows and Linux users look for About under Help, as in VS Code; macOS keeps
+                // it only in the application menu, where the platform puts it.
+                #[cfg(not(target_os = "macos"))]
+                MenuItem::separator(),
+                #[cfg(not(target_os = "macos"))]
+                MenuItem::action(t!("About Wu"), wu_actions::About),
             ],
         },
     ]
