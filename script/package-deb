@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+#
+# Packages an already-built stable Wu (target/release/{wu,cli}) into a .deb for
+# the machine it was built on, with "Open with Wu" in the right-click menu of
+# folders and of the empty area inside a folder.
+#
+# Build first with:
+#   cargo --config .cargo/bundle-config.toml build --release -p wu -p cli
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+target_dir="${CARGO_TARGET_DIR:-target}/release"
+for binary in wu cli; do
+    if [[ ! -x "${target_dir}/${binary}" ]]; then
+        echo "Missing ${target_dir}/${binary}; build the release first." >&2
+        exit 1
+    fi
+done
+
+channel=$(<crates/wu/RELEASE_CHANNEL)
+if [[ "$channel" != "stable" ]]; then
+    echo "crates/wu/RELEASE_CHANNEL is '$channel'; this script packages stable builds only." >&2
+    exit 1
+fi
+
+version_base=$(script/get-crate-version wu)
+commit=$(git rev-parse --short HEAD)
+# The timestamp keeps successive local builds of the same version upgradable.
+version="${version_base}+$(date +%Y%m%d%H%M).${commit}"
+arch=$(dpkg --print-architecture)
+package="wu"
+install_dir="/opt/wu"
+
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+
+mkdir -p "${root}${install_dir}/bin" "${root}${install_dir}/libexec" "${root}/usr/bin"
+strip --strip-unneeded -o "${root}${install_dir}/libexec/wu-editor" "${target_dir}/wu"
+strip --strip-debug -o "${root}${install_dir}/bin/wu" "${target_dir}/cli"
+ln -s "${install_dir}/bin/wu" "${root}/usr/bin/wu"
+
+mkdir -p "${root}/usr/share/icons/hicolor/512x512/apps" "${root}/usr/share/icons/hicolor/1024x1024/apps"
+cp crates/wu/resources/app-icon.png "${root}/usr/share/icons/hicolor/512x512/apps/wu.png"
+cp crates/wu/resources/app-icon@2x.png "${root}/usr/share/icons/hicolor/1024x1024/apps/wu.png"
+
+# inode/directory is what puts Wu under "Open With" for folders in every file manager.
+mkdir -p "${root}/usr/share/applications"
+DO_STARTUP_NOTIFY="true" APP_CLI="wu" APP_ICON="wu" APP_ARGS="%U" APP_NAME="Wu" \
+    envsubst < crates/wu/resources/zed.desktop.in |
+    sed 's|^MimeType=|MimeType=inode/directory;|' \
+        > "${root}/usr/share/applications/me.farshed.Wu.desktop"
+
+# Nautilus: needs python3-nautilus, which is the only way to add top-level menu items.
+mkdir -p "${root}/usr/share/nautilus-python/extensions"
+cat > "${root}/usr/share/nautilus-python/extensions/wu-open.py" <<'EOF'
+import subprocess
+
+import gi
+
+gi.require_version("Nautilus", "3.0")
+from gi.repository import GObject, Nautilus
+
+
+def open_in_wu(_menu, files):
+    paths = [path for path in (file.get_location().get_path() for file in files) if path]
+    if paths:
+        subprocess.Popen(["/usr/bin/wu", *paths], start_new_session=True)
+
+
+class WuOpenExtension(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, _window, files):
+        if not files or not all(file.is_directory() for file in files):
+            return []
+        item = Nautilus.MenuItem(name="WuOpen::Selection", label="Open with Wu", icon="wu")
+        item.connect("activate", open_in_wu, files)
+        return [item]
+
+    def get_background_items(self, _window, current_folder):
+        item = Nautilus.MenuItem(name="WuOpen::Background", label="Open with Wu", icon="wu")
+        item.connect("activate", open_in_wu, [current_folder])
+        return [item]
+EOF
+
+mkdir -p "${root}/usr/share/nemo/actions"
+cat > "${root}/usr/share/nemo/actions/wu-open-folder.nemo_action" <<'EOF'
+[Nemo Action]
+Name=Open with Wu
+Comment=Open the selected folders in Wu
+Exec=/usr/bin/wu %F
+Icon-Name=wu
+Selection=notnone
+Extensions=dir;
+EOF
+cat > "${root}/usr/share/nemo/actions/wu-open-background.nemo_action" <<'EOF'
+[Nemo Action]
+Name=Open with Wu
+Comment=Open this folder in Wu
+Exec=/usr/bin/wu %P
+Icon-Name=wu
+Selection=none
+Extensions=any;
+EOF
+
+mkdir -p "${root}/usr/share/kservices5/ServiceMenus"
+cat > "${root}/usr/share/kservices5/ServiceMenus/wu-open.desktop" <<'EOF'
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=inode/directory;
+Actions=openWithWu;
+X-KDE-Priority=TopLevel
+
+[Desktop Action openWithWu]
+Name=Open with Wu
+Icon=wu
+Exec=/usr/bin/wu %F
+EOF
+
+# The FileManager-Actions spec, read by PCManFM-Qt (and by Caja with caja-actions installed).
+mkdir -p "${root}/usr/share/file-manager/actions"
+cat > "${root}/usr/share/file-manager/actions/wu-open.desktop" <<'EOF'
+[Desktop Entry]
+Type=Action
+Name=Open with Wu
+Icon=wu
+Profiles=folder;
+
+[X-Action-Profile folder]
+MimeTypes=inode/directory;
+Exec=/usr/bin/wu %F
+EOF
+
+# Map each shared library the editor links against to the package that ships it.
+# ldd may report /usr/lib paths for libraries dpkg registered under /lib, so try both.
+package_for_library() {
+    local library=$1
+    local candidate
+    for candidate in "$library" "$(readlink -f "$library")" "${library#/usr}"; do
+        if dpkg -S "$candidate" 2>/dev/null | head -1 | cut -d: -f1 | grep .; then
+            return 0
+        fi
+    done
+    echo "No package ships ${library}; leaving it out of Depends." >&2
+}
+depends=$(
+    ldd "${target_dir}/wu" |
+        awk '/=> \// { print $3 }' |
+        while read -r library; do package_for_library "$library"; done |
+        sort -u |
+        paste -sd, - |
+        sed 's/,/, /g'
+)
+
+installed_size=$(du -sk "$root" | cut -f1)
+mkdir -p "${root}/DEBIAN"
+cat > "${root}/DEBIAN/control" <<EOF
+Package: ${package}
+Version: ${version}
+Architecture: ${arch}
+Maintainer: Wu local build <noreply@localhost>
+Installed-Size: ${installed_size}
+Depends: ${depends}
+Recommends: python3-nautilus
+Section: editors
+Priority: optional
+Homepage: https://github.com/DucHaiTran/wu
+Description: Wu code editor
+ A fast, native code editor, built locally from source (commit ${commit}).
+EOF
+
+cat > "${root}/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+EOF
+cp "${root}/DEBIAN/postinst" "${root}/DEBIAN/postrm"
+chmod 0755 "${root}/DEBIAN/postinst" "${root}/DEBIAN/postrm"
+
+output="${target_dir}/${package}_${version}_${arch}.deb"
+dpkg-deb --root-owner-group --build "$root" "$output"
+echo "$output"
