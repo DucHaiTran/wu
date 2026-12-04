@@ -582,12 +582,21 @@ fn initialize_file_watcher(window: &mut Window, cx: &mut Context<Workspace>) {
     }
 }
 
+const SOFTWARE_EMULATION_WARNING_DISMISSED_KEY: &str = "software_emulation_warning_dismissed";
+
 fn show_software_emulation_warning_if_needed(
     specs: gpui::GpuSpecs,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if specs.is_software_emulated && std::env::var("ZED_ALLOW_EMULATED_GPU").is_err() {
+    // Remote desktops without a GPU, such as NoMachine's virtual sessions, render in software
+    // on every launch, so people who accept that need a way to stop being warned each time.
+    let dismissed = matches!(
+        db::kvp::KeyValueStore::global(cx).read_kvp(SOFTWARE_EMULATION_WARNING_DISMISSED_KEY),
+        Ok(Some(value)) if value == "true"
+    );
+    if specs.is_software_emulated && !dismissed && std::env::var("ZED_ALLOW_EMULATED_GPU").is_err()
+    {
         let (graphics_api, docs_url, open_url) = if cfg!(target_os = "windows") {
             (
                 "DirectX",
@@ -613,19 +622,32 @@ fn show_software_emulation_warning_if_needed(
             Some(message.as_str()),
             &[
                 PromptButton::new(t!("Skip")),
+                PromptButton::new(t!("Don't Show Again")),
                 PromptButton::new(t!("Troubleshoot and Quit")),
             ],
             cx,
         );
         cx.spawn(async move |_, cx| {
-            if prompt.await == Ok(1) {
-                cx.update(|cx| {
-                    cx.open_url(open_url);
-                    cx.quit();
-                });
+            match prompt.await {
+                Ok(1) => {
+                    let kvp = cx.update(|cx| db::kvp::KeyValueStore::global(cx));
+                    kvp.write_kvp(
+                        SOFTWARE_EMULATION_WARNING_DISMISSED_KEY.to_string(),
+                        "true".to_string(),
+                    )
+                    .await?;
+                }
+                Ok(2) => {
+                    cx.update(|cx| {
+                        cx.open_url(open_url);
+                        cx.quit();
+                    });
+                }
+                _ => {}
             }
+            anyhow::Ok(())
         })
-        .detach()
+        .detach_and_log_err(cx)
     }
 }
 
