@@ -262,9 +262,24 @@ impl WgpuContext {
                 .using_alignment(adapter.limits())
         };
         #[cfg(not(target_family = "wasm"))]
-        let required_limits = wgpu::Limits::downlevel_defaults()
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+        let required_limits = {
+            let adapter_limits = adapter.limits();
+            let downlevel = wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone());
+            if downlevel.check_limits(&adapter_limits) {
+                downlevel
+            } else {
+                // Older software renderers, such as the llvmpipe of Mesa 21 that remote desktops
+                // without a GPU fall back to, stay below the downlevel defaults. GPUI needs far
+                // less than those, so take whatever the adapter offers instead of no device.
+                log::warn!(
+                    "Adapter {} is below wgpu's downlevel limits; using its own limits",
+                    adapter.get_info().name
+                );
+                adapter_limits
+            }
+        };
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {

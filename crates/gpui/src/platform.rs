@@ -115,7 +115,9 @@ pub fn guess_compositor() -> &'static str {
     #[cfg(not(feature = "x11"))]
     let x11_display: Option<std::ffi::OsString> = None;
 
-    let use_wayland = wayland_display.is_some_and(|display| !display.is_empty());
+    // Some X11 sessions (NoMachine's, for one) export a WAYLAND_DISPLAY that names no socket,
+    // such as "no". Picking Wayland there would fail to connect, so it needs a real socket.
+    let use_wayland = wayland_display.is_some_and(|display| wayland_socket_exists(&display));
     let use_x11 = x11_display.is_some_and(|display| !display.is_empty());
 
     if use_wayland {
@@ -125,6 +127,21 @@ pub fn guess_compositor() -> &'static str {
     } else {
         "Headless"
     }
+}
+
+/// Resolves WAYLAND_DISPLAY the way libwayland-client does: an absolute path is the socket
+/// itself, anything else is a socket name inside XDG_RUNTIME_DIR.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn wayland_socket_exists(display: &std::ffi::OsStr) -> bool {
+    if display.is_empty() {
+        return false;
+    }
+    let display = std::path::Path::new(display);
+    if display.is_absolute() {
+        return display.exists();
+    }
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|runtime_dir| std::path::Path::new(&runtime_dir).join(display).exists())
 }
 
 #[expect(missing_docs)]

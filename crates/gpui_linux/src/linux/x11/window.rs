@@ -449,6 +449,7 @@ impl X11WindowState {
         executor: ForegroundExecutor,
         gpu_context: gpui_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
+        has_dri3: bool,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -473,12 +474,17 @@ impl X11WindowState {
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
-        let visual = match visual_set.transparent {
-            Some(visual) => visual,
-            None => {
-                log::warn!("Unable to find a transparent visual",);
+        // Without DRI3 the only renderer that can present is a software one, such as llvmpipe
+        // on a remote desktop with no GPU. The llvmpipe of Mesa 21 leaves windows with a 32-bit
+        // visual black, so those servers get an opaque window.
+        let visual = if has_dri3 {
+            visual_set.transparent.unwrap_or_else(|| {
+                log::warn!("Unable to find a transparent visual");
                 visual_set.inherit
-            }
+            })
+        } else {
+            log::info!("X server has no DRI3; using an opaque visual");
+            visual_set.opaque.unwrap_or(visual_set.inherit)
         };
         log::info!("Using {:?}", visual);
 
@@ -922,6 +928,7 @@ impl X11Window {
         executor: ForegroundExecutor,
         gpu_context: gpui_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
+        has_dri3: bool,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
@@ -941,6 +948,7 @@ impl X11Window {
                 executor,
                 gpu_context,
                 compositor_gpu,
+                has_dri3,
                 params,
                 xcb,
                 client_side_decorations_supported,

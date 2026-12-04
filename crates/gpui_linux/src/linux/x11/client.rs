@@ -187,6 +187,9 @@ pub struct X11ClientState {
 
     pub(crate) gpu_context: GpuContext,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
+    /// Whether the X server can take GPU-rendered buffers. Without DRI3 only a software
+    /// renderer can present, which needs an opaque visual.
+    pub(crate) has_dri3: bool,
 
     pub(crate) scale_factor: f32,
 
@@ -478,6 +481,11 @@ impl X11Client {
 
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
+        let has_dri3 = xcb_connection
+            .extension_information(dri3::X11_EXTENSION_NAME)
+            .ok()
+            .flatten()
+            .is_some();
 
         let xcb_connection = Rc::new(xcb_connection);
 
@@ -565,6 +573,7 @@ impl X11Client {
             pinch_scale: 1.0,
             gpu_context: Rc::new(RefCell::new(None)),
             compositor_gpu,
+            has_dri3,
             scale_factor,
 
             xkb_context,
@@ -1765,6 +1774,7 @@ impl LinuxClient for X11Client {
             state.common.foreground_executor.clone(),
             state.gpu_context.clone(),
             compositor_gpu,
+            state.has_dri3,
             params,
             &xcb_connection,
             client_side_decorations_supported,
